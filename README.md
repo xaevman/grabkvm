@@ -31,7 +31,7 @@ after `install` are passed to the service. `uninstall` removes it. To update:
 ### Linux (server)
 
 ```sh
-sudo usermod -aG input $USER          # one-time: read /dev/input; then log out and back in
+sudo usermod -aG input $USER          # one-time: read /dev/input; then reboot
 nix profile add git+ssh://git@github.com/xaevman/grabkvm
 grabkvm-server -l                     # check which devices it will capture
 grabkvm-server -g                     # create ~/.config/grabkvm/psk (first time only)
@@ -40,8 +40,9 @@ journalctl --user -u grabkvm-server -f
 ```
 
 The `input` group lets any of your processes read every keystroke. That is what this
-tool needs, but be aware of it. The systemd user manager only picks the group up after
-a full logout (or reboot); until then the service logs "no usable input devices".
+tool needs, but be aware of it. The service gets its groups from the systemd user manager,
+which can survive a logout, so reboot after joining the group. Until then the service logs
+"no usable input devices".
 
 Clipboard sync needs the compositor's data-control protocol. It works on current COSMIC
 as-is; on older versions set `COSMIC_DATA_CONTROL_ENABLED=1` in the session environment.
