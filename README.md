@@ -15,8 +15,9 @@ ways. Small C, no portals, works on COSMIC (or any Wayland compositor).
 | Action | What happens |
 |---|---|
 | `Ctrl+Alt+→` on Linux | Input goes to the Mac (once you release the keys) |
-| Move the Mac cursor off its **left** edge | Input returns to Linux (`-e right`/`none` to change) |
 | `Ctrl+Alt+←` | Input returns to Linux; works even if the Mac is gone |
+
+Switching is hotkey-only; the Mac cursor just stops at its screen edges.
 
 If the server dies, the kernel drops the grab, so you can never be locked out.
 
@@ -58,12 +59,12 @@ Security > Accessibility). Grant it to the terminal you run it from, then restar
 client. Rebuilding can make macOS ask again.
 
 Client options: `-m 1.5` mouse speed, `-w 60` scroll pixels per notch, `-s` swap
-Ctrl/Cmd, `-e left|right|none` return edge, `-v` verbose.
+Ctrl/Cmd, `-v` verbose.
 
 ## Testing without the Mac
 
 `grabkvm-dump HOST` builds on Linux too. It connects like the client and prints every event.
-Type `leave` to hand input back or `clip some text` to send clipboard text.
+Type `clip some text` to send clipboard text.
 
 `make asan` builds with AddressSanitizer + UBSan.
 

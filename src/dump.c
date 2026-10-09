@@ -1,6 +1,5 @@
 // grabkvm-dump: a test client that prints what the server sends.
-// Commands on stdin:  leave            ask the server to take input back
-//                     clip <text>      send clipboard text
+// Command on stdin:   clip <text>      send clipboard text
 #include "proto.h"
 
 #include <errno.h>
@@ -43,8 +42,7 @@ int main(int argc, char **argv)
         if (p[1].revents & POLLIN) {
             if (!fgets(line, sizeof line, stdin)) break;
             line[strcspn(line, "\n")] = 0;
-            if (strcmp(line, "leave") == 0) conn_send(&c, MSG_LEAVE, NULL, 0);
-            else if (strncmp(line, "clip ", 5) == 0) conn_send(&c, MSG_CLIPBOARD, line + 5, strlen(line + 5));
+            if (strncmp(line, "clip ", 5) == 0) conn_send(&c, MSG_CLIPBOARD, line + 5, strlen(line + 5));
         }
         if (p[0].revents & (POLLIN | POLLHUP | POLLERR)) {
             if (conn_fill(&c) < 0) { logmsg("server closed"); return 1; }

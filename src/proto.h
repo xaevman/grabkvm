@@ -28,8 +28,7 @@ enum {
     MSG_HELLO     = 1, // u32 LE protocol version
     MSG_INPUT     = 2, // server->client: n * wire_event, ends with a SYN_REPORT
     MSG_ENTER     = 3, // server->client: input now belongs to the client
-    MSG_LEAVE     = 4, // client->server: cursor left via the edge, take input back
-                       // server->client: input taken back (hotkey), release everything
+    MSG_LEAVE     = 4, // server->client: input taken back (hotkey), release everything
     MSG_CLIPBOARD = 5, // either way: UTF-8 text
     MSG_PING      = 6, // either way: keepalive, no body
 };

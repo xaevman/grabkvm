@@ -21,9 +21,6 @@ char  *clip_get_text(size_t *len);
 void   clip_set_text(const char *text, size_t len);
 double double_click_interval(void);
 
-enum { EDGE_NONE, EDGE_LEFT, EDGE_RIGHT };
-
-static int    opt_edge = EDGE_LEFT;
 static double opt_speed = 1.0;
 static double opt_scroll_px = 40.0; // pixels per wheel notch
 static int    opt_swap;             // swap Ctrl and Cmd
@@ -199,8 +196,6 @@ static int display_bounds(CGPoint p, CGRect *out)
     return 1;
 }
 
-static void send_leave(void);
-
 static void handle_motion(int dx, int dy)
 {
     acc_x += dx * opt_speed;
@@ -222,12 +217,6 @@ static void handle_motion(int dx, int dy)
     }
     CGPoint np = CGPointMake(cur.x + mx, cur.y + my);
     if (!display_bounds(np, NULL)) {
-        if (buttons == 0 &&
-            ((opt_edge == EDGE_LEFT && np.x < CGRectGetMinX(b)) ||
-             (opt_edge == EDGE_RIGHT && np.x >= CGRectGetMaxX(b)))) {
-            send_leave();
-            return;
-        }
         np.x = fmin(fmax(np.x, CGRectGetMinX(b)), CGRectGetMaxX(b) - 1);
         np.y = fmin(fmax(np.y, CGRectGetMinY(b)), CGRectGetMaxY(b) - 1);
     }
@@ -322,14 +311,6 @@ static void release_all(void)
 }
 
 // ---------------------------------------------------------------- protocol
-
-static void send_leave(void)
-{
-    release_all();
-    active = 0;
-    logmsg("input -> server (edge)");
-    conn_send(&conn, MSG_LEAVE, NULL, 0);
-}
 
 // Events for one SYN frame are accumulated so that motion, and the legacy
 // and high-resolution wheel events that arrive together, become one CGEvent.
@@ -445,7 +426,6 @@ static void usage(void)
             "usage: grabkvm-client [options] SERVER\n"
             "  -p PORT    server port (default %s)\n"
             "  -K FILE    pre-shared key file (default %s)\n"
-            "  -e EDGE    screen edge that returns input to the server: left, right, none (default left)\n"
             "  -m SPEED   mouse speed multiplier (default 1.0)\n"
             "  -w PIXELS  scroll distance per wheel notch (default 40)\n"
             "  -s         swap Ctrl and Cmd\n"
@@ -457,16 +437,10 @@ int main(int argc, char **argv)
 {
     const char *port = GRABKVM_DEFAULT_PORT, *keyfile = NULL;
     int opt;
-    while ((opt = getopt(argc, argv, "p:K:e:m:w:svh")) != -1) {
+    while ((opt = getopt(argc, argv, "p:K:m:w:svh")) != -1) {
         switch (opt) {
         case 'p': port = optarg; break;
         case 'K': keyfile = optarg; break;
-        case 'e':
-            if (!strcmp(optarg, "left")) opt_edge = EDGE_LEFT;
-            else if (!strcmp(optarg, "right")) opt_edge = EDGE_RIGHT;
-            else if (!strcmp(optarg, "none")) opt_edge = EDGE_NONE;
-            else { usage(); return 2; }
-            break;
         case 'm': opt_speed = atof(optarg); break;
         case 'w': opt_scroll_px = atof(optarg); break;
         case 's': opt_swap = 1; break;

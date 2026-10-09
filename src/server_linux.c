@@ -524,9 +524,6 @@ static void handle_client(void)
     int r;
     while ((r = conn_next(&client, &type, &body, &len)) == 1) {
         switch (type) {
-        case MSG_LEAVE:
-            if (state != LOCAL) go_local("client edge");
-            break;
         case MSG_CLIPBOARD:
             if (verbose) logmsg("clipboard <- client (%zu bytes)", len);
             clip_set(body, len);
