@@ -1,0 +1,85 @@
+// Shared wire protocol, crypto and helpers for grabkvm server and clients.
+//
+// Connection setup (both sides send first, then read):
+//   magic "GRABKVM\1" (8) || ephemeral X25519 public key (32)
+// Session keys:
+//   shared = X25519(my_secret, peer_public)
+//   key_dir = BLAKE2b-256(key = PSK, label_dir || shared || server_pub || client_pub)
+// Every message after that is a frame:
+//   u32 BE length L || 16-byte MAC || L bytes XChaCha20-Poly1305 ciphertext
+// with the length header as associated data and a per-direction counter nonce.
+// The first frame each way is MSG_HELLO; decrypting it proves the peer holds the PSK.
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define GRABKVM_PROTO_VERSION 1
+#define GRABKVM_DEFAULT_PORT  "24842"
+
+#define CLIP_MAX       (1u << 20)          // largest clipboard text we sync
+#define MSG_MAX        (1 + CLIP_MAX)      // type byte + body
+#define FRAME_HDR      (4 + 16)
+
+#define PING_INTERVAL  5.0                 // seconds between pings
+#define PEER_TIMEOUT   15.0                // drop the peer after this much silence
+
+enum {
+    MSG_HELLO     = 1, // u32 LE protocol version
+    MSG_INPUT     = 2, // server->client: n * wire_event, ends with a SYN_REPORT
+    MSG_ENTER     = 3, // server->client: input now belongs to the client
+    MSG_LEAVE     = 4, // client->server: cursor left via the edge, take input back
+                       // server->client: input taken back (hotkey), release everything
+    MSG_CLIPBOARD = 5, // either way: UTF-8 text
+    MSG_PING      = 6, // either way: keepalive, no body
+};
+
+// One evdev event as sent on the wire (8 bytes, little endian).
+typedef struct {
+    uint16_t type;
+    uint16_t code;
+    int32_t  value;
+} wire_event;
+
+#define WIRE_EVENT_SIZE 8
+void wire_event_put(uint8_t *dst, const wire_event *ev);
+void wire_event_get(wire_event *ev, const uint8_t *src);
+
+typedef struct {
+    int      fd;
+    uint8_t  tx_key[32], rx_key[32];
+    uint64_t tx_ctr, rx_ctr;
+    uint8_t *in;        // raw bytes received but not yet consumed
+    size_t   in_len;
+    uint8_t *plain;     // last decrypted message
+    uint8_t *out;       // frame being sent
+    double   last_rx, last_tx;
+} conn_t;
+
+// Load a 32-byte pre-shared key stored as 64 hex characters.
+// path may be NULL for the default ($XDG_CONFIG_HOME or ~/.config)/grabkvm/psk.
+// Refuses files readable by group or others.
+int  psk_load(const char *path, uint8_t psk[32]);
+// Write a fresh key to path (or the default), failing if it already exists.
+int  psk_generate(const char *path);
+const char *psk_default_path(void);
+
+void random_bytes(void *buf, size_t n);
+double now_sec(void);
+void logmsg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+int  tcp_listen(const char *bind_addr, const char *port);
+int  tcp_connect(const char *host, const char *port, double timeout);
+
+// Run the key exchange and HELLO on a connected socket. Leaves the socket
+// non-blocking. Returns 0 on success; on failure closes nothing (caller owns fd).
+int  conn_handshake(conn_t *c, int fd, const uint8_t psk[32], int is_server);
+int  conn_send(conn_t *c, uint8_t type, const void *body, size_t len);
+// Read whatever is available. Returns -1 when the peer closed or errored.
+int  conn_fill(conn_t *c);
+// Pop the next complete message. Returns 1 with *body valid until the next call,
+// 0 if more bytes are needed, -1 on a protocol or authentication error.
+int  conn_next(conn_t *c, uint8_t *type, const uint8_t **body, size_t *len);
+void conn_close(conn_t *c);
+// Send a ping if due; returns -1 if the peer has gone quiet for too long.
+int  conn_keepalive(conn_t *c);

@@ -1,0 +1,624 @@
+// grabkvm-server: captures keyboard and mouse straight from evdev on Linux and
+// forwards them to one connected client. Works under any Wayland compositor
+// because it never talks to the compositor for input: EVIOCGRAB hides the
+// devices from it while the client has control.
+//
+// Ctrl+Alt+Right  give input to the client (takes effect once all keys are up)
+// Ctrl+Alt+Left   take input back (always handled locally, even if the client is gone)
+#define _GNU_SOURCE
+#include "proto.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <getopt.h>
+#include <linux/input.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/inotify.h>
+#include <sys/ioctl.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <monocypher.h>
+
+#define MAX_DEVS     32
+#define MAX_EXCLUDES 16
+#define FRAME_EVENTS 128
+
+// epoll tags; devices use TAG_DEV + slot
+enum { TAG_LISTEN = 1, TAG_CLIENT, TAG_INOTIFY, TAG_CLIP, TAG_DEV = 100 };
+
+enum { KIND_NONE = 0, KIND_KEYBOARD = 1, KIND_MOUSE = 2 };
+
+typedef struct {
+    int        fd; // -1 when the slot is free
+    int        kind;
+    int        dropped; // saw SYN_DROPPED, discarding until SYN_REPORT
+    char       node[32]; // "event12"
+    char       name[128];
+    uint8_t    down[KEY_CNT / 8 + 1];
+    wire_event frame[FRAME_EVENTS];
+    int        nframe;
+} device;
+
+static enum { LOCAL, PENDING, REMOTE } state = LOCAL;
+
+static device devs[MAX_DEVS];
+static int epfd;
+static int listen_fd = -1;
+static conn_t client = { .fd = -1 };
+static int client_ok;
+static const uint8_t *g_psk;
+
+static const char *excludes[MAX_EXCLUDES];
+static int nexcludes;
+static int verbose;
+
+static int clip_fd = -1;
+static pid_t clip_pid;
+static uint8_t clip_last[32]; // hash of the last text sent or received, to stop echo loops
+
+// ---------------------------------------------------------------- device discovery
+
+// sysfs capability files are hex longs, most significant word first.
+static int sysfs_bit(const char *node, const char *cap, int bit)
+{
+    char path[256], buf[1024];
+    snprintf(path, sizeof path, "/sys/class/input/%s/device/capabilities/%s", node, cap);
+    FILE *f = fopen(path, "re");
+    if (!f) return 0;
+    if (!fgets(buf, sizeof buf, f)) buf[0] = 0;
+    fclose(f);
+
+    unsigned long words[64];
+    int n = 0;
+    for (char *tok = strtok(buf, " \n"); tok && n < 64; tok = strtok(NULL, " \n"))
+        words[n++] = strtoul(tok, NULL, 16);
+    int bpl = (int)(8 * sizeof(unsigned long));
+    int idx = bit / bpl;
+    if (idx >= n) return 0;
+    return (words[n - 1 - idx] >> (bit % bpl)) & 1;
+}
+
+static void sysfs_name(const char *node, char *out, size_t outsz)
+{
+    char path[256];
+    snprintf(path, sizeof path, "/sys/class/input/%s/device/name", node);
+    FILE *f = fopen(path, "re");
+    out[0] = 0;
+    if (f) {
+        if (fgets(out, (int)outsz, f)) out[strcspn(out, "\n")] = 0;
+        fclose(f);
+    }
+}
+
+static int classify(const char *node)
+{
+    if (sysfs_bit(node, "key", KEY_A) && sysfs_bit(node, "key", KEY_Z) && sysfs_bit(node, "key", KEY_SPACE))
+        return KIND_KEYBOARD;
+    if (sysfs_bit(node, "rel", REL_X) && sysfs_bit(node, "rel", REL_Y) && sysfs_bit(node, "key", BTN_LEFT))
+        return KIND_MOUSE;
+    return KIND_NONE;
+}
+
+static int excluded(const char *name)
+{
+    for (int i = 0; i < nexcludes; i++)
+        if (strcasestr(name, excludes[i])) return 1;
+    return 0;
+}
+
+static const char *kind_str(int k)
+{
+    return k == KIND_KEYBOARD ? "keyboard" : k == KIND_MOUSE ? "mouse" : "-";
+}
+
+static int is_event_node(const char *s)
+{
+    return strncmp(s, "event", 5) == 0 && s[5] >= '0' && s[5] <= '9';
+}
+
+static void list_devices(void)
+{
+    DIR *d = opendir("/sys/class/input");
+    if (!d) { perror("/sys/class/input"); return; }
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!is_event_node(e->d_name)) continue;
+        char name[128];
+        sysfs_name(e->d_name, name, sizeof name);
+        int k = classify(e->d_name);
+        printf("%-8s %-9s %s%s\n", e->d_name, kind_str(k), name,
+               k && excluded(name) ? "  (excluded)" : "");
+    }
+    closedir(d);
+}
+
+static int grab(device *dv, int on)
+{
+    if (ioctl(dv->fd, EVIOCGRAB, (void *)(intptr_t)on) < 0) {
+        logmsg("%s %s (%s): %s", on ? "grab" : "ungrab", dv->node, dv->name, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static void add_device(const char *node)
+{
+    for (int i = 0; i < MAX_DEVS; i++)
+        if (devs[i].fd >= 0 && strcmp(devs[i].node, node) == 0) return;
+
+    int kind = classify(node);
+    if (!kind) return;
+    char name[128];
+    sysfs_name(node, name, sizeof name);
+    if (excluded(name)) return;
+
+    int slot = -1;
+    for (int i = 0; i < MAX_DEVS; i++)
+        if (devs[i].fd < 0) { slot = i; break; }
+    if (slot < 0) { logmsg("too many input devices, ignoring %s", node); return; }
+
+    char path[64];
+    snprintf(path, sizeof path, "/dev/input/%s", node);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        // Freshly created nodes get their permissions from udev a moment later;
+        // the IN_ATTRIB that follows retries.
+        if (errno != EACCES || verbose) logmsg("open %s (%s): %s", path, name, strerror(errno));
+        return;
+    }
+
+    device *dv = &devs[slot];
+    memset(dv, 0, sizeof *dv);
+    dv->fd = fd;
+    dv->kind = kind;
+    snprintf(dv->node, sizeof dv->node, "%s", node);
+    snprintf(dv->name, sizeof dv->name, "%s", name);
+    ioctl(fd, EVIOCGKEY(sizeof dv->down), dv->down);
+
+    struct epoll_event ev = { .events = EPOLLIN, .data.u32 = TAG_DEV + (uint32_t)slot };
+    epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev);
+    logmsg("using %s %s (%s)", kind_str(kind), node, name);
+    if (state == REMOTE) grab(dv, 1);
+}
+
+static void remove_device(device *dv)
+{
+    logmsg("removed %s (%s)", dv->node, dv->name);
+    epoll_ctl(epfd, EPOLL_CTL_DEL, dv->fd, NULL);
+    close(dv->fd);
+    dv->fd = -1;
+}
+
+static void scan_devices(void)
+{
+    DIR *d = opendir("/dev/input");
+    if (!d) { perror("/dev/input"); return; }
+    struct dirent *e;
+    while ((e = readdir(d)))
+        if (is_event_node(e->d_name)) add_device(e->d_name);
+    closedir(d);
+}
+
+static void handle_inotify(int fd)
+{
+    char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof buf)) > 0) {
+        for (char *p = buf; p < buf + n;) {
+            struct inotify_event *ie = (struct inotify_event *)p;
+            if (ie->len && is_event_node(ie->name) && (ie->mask & (IN_CREATE | IN_ATTRIB)))
+                add_device(ie->name);
+            p += sizeof *ie + ie->len;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- key state
+
+static int held(int code)
+{
+    for (int i = 0; i < MAX_DEVS; i++)
+        if (devs[i].fd >= 0 && (devs[i].down[code / 8] >> (code % 8) & 1)) return 1;
+    return 0;
+}
+
+static int any_held(void)
+{
+    for (int i = 0; i < MAX_DEVS; i++) {
+        if (devs[i].fd < 0) continue;
+        for (size_t b = 0; b < sizeof devs[i].down; b++)
+            if (devs[i].down[b]) return 1;
+    }
+    return 0;
+}
+
+static int hotkey_mods(void)
+{
+    return (held(KEY_LEFTCTRL) || held(KEY_RIGHTCTRL)) && (held(KEY_LEFTALT) || held(KEY_RIGHTALT));
+}
+
+// ---------------------------------------------------------------- state changes
+
+static void go_local(const char *why)
+{
+    if (state == REMOTE) {
+        for (int i = 0; i < MAX_DEVS; i++)
+            if (devs[i].fd >= 0) grab(&devs[i], 0);
+        if (client_ok) conn_send(&client, MSG_LEAVE, NULL, 0);
+    }
+    if (state != LOCAL) logmsg("input -> local (%s)", why);
+    state = LOCAL;
+    for (int i = 0; i < MAX_DEVS; i++) devs[i].nframe = 0;
+}
+
+static void go_remote(void)
+{
+    for (int i = 0; i < MAX_DEVS; i++) {
+        if (devs[i].fd < 0) continue;
+        grab(&devs[i], 1);
+        devs[i].nframe = 0;
+    }
+    state = REMOTE;
+    conn_send(&client, MSG_ENTER, NULL, 0);
+    logmsg("input -> client");
+}
+
+static void drop_client(const char *why)
+{
+    if (client.fd < 0) return;
+    logmsg("client disconnected (%s)", why);
+    go_local("client gone");
+    epoll_ctl(epfd, EPOLL_CTL_DEL, client.fd, NULL);
+    conn_close(&client);
+    client_ok = 0;
+}
+
+// ---------------------------------------------------------------- input
+
+static void flush_frame(device *dv)
+{
+    if (dv->nframe == 0) return;
+    if (state == REMOTE && client_ok) {
+        uint8_t buf[FRAME_EVENTS * WIRE_EVENT_SIZE];
+        for (int i = 0; i < dv->nframe; i++) wire_event_put(buf + i * WIRE_EVENT_SIZE, &dv->frame[i]);
+        if (conn_send(&client, MSG_INPUT, buf, (size_t)dv->nframe * WIRE_EVENT_SIZE) < 0)
+            drop_client("send failed");
+    }
+    dv->nframe = 0;
+}
+
+static void handle_event(device *dv, const struct input_event *ie)
+{
+    if (ie->type == EV_SYN && ie->code == SYN_DROPPED) {
+        dv->dropped = 1;
+        dv->nframe = 0;
+        return;
+    }
+    if (dv->dropped) {
+        if (ie->type == EV_SYN && ie->code == SYN_REPORT) {
+            dv->dropped = 0;
+            memset(dv->down, 0, sizeof dv->down);
+            ioctl(dv->fd, EVIOCGKEY(sizeof dv->down), dv->down);
+        }
+        return;
+    }
+
+    if (ie->type == EV_KEY && ie->code < KEY_CNT) {
+        if (ie->value) dv->down[ie->code / 8] |= (uint8_t)(1 << (ie->code % 8));
+        else dv->down[ie->code / 8] &= (uint8_t)~(1 << (ie->code % 8));
+
+        if (ie->value == 1 && hotkey_mods()) {
+            if (ie->code == KEY_LEFT && state != LOCAL) {
+                go_local("hotkey");
+                return;
+            }
+            if (ie->code == KEY_RIGHT && state == LOCAL) {
+                if (client_ok) {
+                    state = PENDING; // grab once Ctrl/Alt/Right are released
+                } else {
+                    logmsg("hotkey pressed but no client is connected");
+                }
+                return;
+            }
+        }
+    }
+
+    if (state != REMOTE) return;
+
+    int keep = ie->type == EV_KEY || ie->type == EV_REL || (ie->type == EV_SYN && ie->code == SYN_REPORT);
+    if (!keep) return;
+    if (dv->nframe < FRAME_EVENTS) {
+        dv->frame[dv->nframe++] = (wire_event){ ie->type, ie->code, ie->value };
+    }
+    if (ie->type == EV_SYN || dv->nframe == FRAME_EVENTS) {
+        if (ie->type != EV_SYN) // oversized frame: terminate it ourselves
+            dv->frame[dv->nframe - 1] = (wire_event){ EV_SYN, SYN_REPORT, 0 };
+        flush_frame(dv);
+    }
+}
+
+static void handle_device(int slot)
+{
+    device *dv = &devs[slot];
+    struct input_event ies[64];
+    for (;;) {
+        ssize_t n = read(dv->fd, ies, sizeof ies);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EINTR) break;
+            remove_device(dv); // ENODEV: unplugged
+            return;
+        }
+        if (n == 0) break;
+        for (size_t i = 0; i < (size_t)n / sizeof ies[0]; i++) {
+            handle_event(dv, &ies[i]);
+            if (dv->fd < 0) return;
+        }
+    }
+    if (state == PENDING && !any_held()) go_remote();
+}
+
+// ---------------------------------------------------------------- clipboard
+
+static const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static size_t b64_decode(const char *s, size_t n, uint8_t *out)
+{
+    uint32_t acc = 0;
+    int bits = 0;
+    size_t o = 0;
+    for (size_t i = 0; i < n; i++) {
+        const char *p = strchr(B64, s[i]);
+        if (!p || !s[i]) continue; // skips '=' padding and whitespace
+        acc = acc << 6 | (uint32_t)(p - B64);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out[o++] = (uint8_t)(acc >> bits);
+        }
+    }
+    return o;
+}
+
+static void clip_start(void)
+{
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) < 0) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        dup2(p[1], 1);
+        // One base64 line per clipboard change.
+        execlp("wl-paste", "wl-paste", "--no-newline", "--type", "text", "--watch",
+               "sh", "-c", "base64 -w0; echo", (char *)NULL);
+        fprintf(stderr, "exec wl-paste: %s\n", strerror(errno));
+        _exit(127);
+    }
+    close(p[1]);
+    if (pid < 0) { close(p[0]); return; }
+    clip_pid = pid;
+    clip_fd = p[0];
+    fcntl(clip_fd, F_SETFL, O_NONBLOCK);
+    struct epoll_event ev = { .events = EPOLLIN, .data.u32 = TAG_CLIP };
+    epoll_ctl(epfd, EPOLL_CTL_ADD, clip_fd, &ev);
+}
+
+static void clip_local_changed(const uint8_t *text, size_t len)
+{
+    uint8_t h[32];
+    crypto_blake2b(h, 32, text, len);
+    if (memcmp(h, clip_last, 32) == 0) return; // our own write echoing back
+    memcpy(clip_last, h, 32);
+    if (!client_ok || len == 0) return;
+    if (len > CLIP_MAX) { logmsg("clipboard too large to sync (%zu bytes)", len); return; }
+    if (verbose) logmsg("clipboard -> client (%zu bytes)", len);
+    if (conn_send(&client, MSG_CLIPBOARD, text, len) < 0) drop_client("send failed");
+}
+
+static void handle_clip(void)
+{
+    static char *line;
+    static size_t len, cap;
+    static int overflow;
+    char buf[65536];
+    for (;;) {
+        ssize_t n = read(clip_fd, buf, sizeof buf);
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
+            logmsg("wl-paste exited; clipboard sync disabled. COSMIC needs "
+                   "COSMIC_DATA_CONTROL_ENABLED=1 in the session environment.");
+            epoll_ctl(epfd, EPOLL_CTL_DEL, clip_fd, NULL);
+            close(clip_fd);
+            clip_fd = -1;
+            waitpid(clip_pid, NULL, WNOHANG);
+            return;
+        }
+        if (n < 0) return;
+        for (ssize_t i = 0; i < n; i++) {
+            if (buf[i] != '\n') {
+                if (overflow) continue;
+                if (len == cap) {
+                    if (cap >= CLIP_MAX * 2) { overflow = 1; continue; }
+                    cap = cap ? cap * 2 : 4096;
+                    line = realloc(line, cap);
+                }
+                line[len++] = buf[i];
+                continue;
+            }
+            if (overflow) logmsg("clipboard too large to sync");
+            else {
+                uint8_t *text = malloc(len + 1);
+                size_t tlen = b64_decode(line, len, text);
+                clip_local_changed(text, tlen);
+                crypto_wipe(text, tlen);
+                free(text);
+            }
+            crypto_wipe(line, len);
+            len = 0;
+            overflow = 0;
+        }
+    }
+}
+
+static void clip_set(const uint8_t *text, size_t len)
+{
+    crypto_blake2b(clip_last, 32, text, len);
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) < 0) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        // wl-copy leaves a daemon running to serve the selection; don't let it
+        // hold on to our stdout/stderr.
+        int devnull = open("/dev/null", O_WRONLY);
+        dup2(p[0], 0);
+        dup2(devnull, 1);
+        dup2(devnull, 2);
+        execlp("wl-copy", "wl-copy", "--type", "text/plain;charset=utf-8", (char *)NULL);
+        _exit(127);
+    }
+    close(p[0]);
+    if (pid > 0) {
+        size_t off = 0;
+        while (off < len) {
+            ssize_t w = write(p[1], text + off, len - off);
+            if (w <= 0 && errno != EINTR) break;
+            if (w > 0) off += (size_t)w;
+        }
+    }
+    close(p[1]);
+    // wl-copy forks a background owner for the selection and exits right away.
+    if (pid > 0) waitpid(pid, NULL, 0);
+}
+
+// ---------------------------------------------------------------- network
+
+static void handle_listen(void)
+{
+    int fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
+    if (fd < 0) return;
+    if (client.fd >= 0) drop_client("replaced by new connection");
+    conn_t c;
+    if (conn_handshake(&c, fd, g_psk, 1) < 0) {
+        close(fd);
+        return;
+    }
+    client = c;
+    client_ok = 1;
+    struct epoll_event ev = { .events = EPOLLIN, .data.u32 = TAG_CLIENT };
+    epoll_ctl(epfd, EPOLL_CTL_ADD, client.fd, &ev);
+    logmsg("client connected; press Ctrl+Alt+Right to switch to it");
+}
+
+static void handle_client(void)
+{
+    if (conn_fill(&client) < 0) { drop_client("closed"); return; }
+    uint8_t type;
+    const uint8_t *body;
+    size_t len;
+    int r;
+    while ((r = conn_next(&client, &type, &body, &len)) == 1) {
+        switch (type) {
+        case MSG_LEAVE:
+            if (state != LOCAL) go_local("client edge");
+            break;
+        case MSG_CLIPBOARD:
+            if (verbose) logmsg("clipboard <- client (%zu bytes)", len);
+            clip_set(body, len);
+            break;
+        default: break; // PING and anything newer
+        }
+        if (client.fd < 0) return;
+    }
+    if (r < 0) drop_client("bad frame");
+}
+
+// ---------------------------------------------------------------- main
+
+static void usage(void)
+{
+    fprintf(stderr,
+            "usage: grabkvm-server [options]\n"
+            "  -p PORT    listen port (default %s)\n"
+            "  -b ADDR    bind address (default all)\n"
+            "  -K FILE    pre-shared key file (default %s)\n"
+            "  -g         generate a new key file and exit\n"
+            "  -x NAME    ignore input devices whose name contains NAME (repeatable)\n"
+            "  -l         list input devices and exit\n"
+            "  -v         verbose\n",
+            GRABKVM_DEFAULT_PORT, psk_default_path());
+}
+
+int main(int argc, char **argv)
+{
+    const char *port = GRABKVM_DEFAULT_PORT, *bind_addr = NULL, *keyfile = NULL;
+    int list = 0, gen = 0;
+    int opt;
+    while ((opt = getopt(argc, argv, "p:b:K:gx:lvh")) != -1) {
+        switch (opt) {
+        case 'p': port = optarg; break;
+        case 'b': bind_addr = optarg; break;
+        case 'K': keyfile = optarg; break;
+        case 'g': gen = 1; break;
+        case 'x':
+            if (nexcludes < MAX_EXCLUDES) excludes[nexcludes++] = optarg;
+            break;
+        case 'l': list = 1; break;
+        case 'v': verbose = 1; break;
+        default: usage(); return 2;
+        }
+    }
+    if (gen) return psk_generate(keyfile) < 0;
+    if (list) { list_devices(); return 0; }
+
+    uint8_t psk[32];
+    if (psk_load(keyfile, psk) < 0) return 1;
+    g_psk = psk;
+
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGCHLD, SIG_DFL);
+    for (int i = 0; i < MAX_DEVS; i++) devs[i].fd = -1;
+
+    epfd = epoll_create1(EPOLL_CLOEXEC);
+    listen_fd = tcp_listen(bind_addr, port);
+    if (listen_fd < 0) return 1;
+    struct epoll_event ev = { .events = EPOLLIN, .data.u32 = TAG_LISTEN };
+    epoll_ctl(epfd, EPOLL_CTL_ADD, listen_fd, &ev);
+
+    int ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (ino >= 0 && inotify_add_watch(ino, "/dev/input", IN_CREATE | IN_ATTRIB) >= 0) {
+        ev = (struct epoll_event){ .events = EPOLLIN, .data.u32 = TAG_INOTIFY };
+        epoll_ctl(epfd, EPOLL_CTL_ADD, ino, &ev);
+    }
+
+    scan_devices();
+    int ndev = 0;
+    for (int i = 0; i < MAX_DEVS; i++) ndev += devs[i].fd >= 0;
+    if (ndev == 0)
+        logmsg("no usable input devices; is this user in the 'input' group? (see -l)");
+
+    clip_start();
+    logmsg("listening on port %s", port);
+
+    for (;;) {
+        struct epoll_event evs[16];
+        int n = epoll_wait(epfd, evs, 16, 1000);
+        if (n < 0 && errno != EINTR) { perror("epoll_wait"); return 1; }
+        for (int i = 0; i < n; i++) {
+            uint32_t tag = evs[i].data.u32;
+            if (tag == TAG_LISTEN) handle_listen();
+            else if (tag == TAG_CLIENT) { if (client.fd >= 0) handle_client(); }
+            else if (tag == TAG_INOTIFY) handle_inotify(ino);
+            else if (tag == TAG_CLIP) { if (clip_fd >= 0) handle_clip(); }
+            else if (tag >= TAG_DEV && tag < TAG_DEV + MAX_DEVS) {
+                if (devs[tag - TAG_DEV].fd >= 0) handle_device((int)(tag - TAG_DEV));
+            }
+        }
+        if (client_ok && conn_keepalive(&client) < 0) drop_client("timeout");
+    }
+}
