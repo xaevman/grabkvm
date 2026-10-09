@@ -10,9 +10,11 @@ PREFIX  ?= /usr/local
 
 ifeq ($(UNAME),Darwin)
   TARGETS := $(BUILD)/grabkvm-client $(BUILD)/grabkvm-dump
+  SRCS    := src/client_macos.c src/service.c src/proto.c src/dump.c
   CFLAGS  += -D_DARWIN_C_SOURCE
 else
   TARGETS := $(BUILD)/grabkvm-server $(BUILD)/grabkvm-dump
+  SRCS    := src/server_linux.c src/service.c src/proto.c src/dump.c
   # Helper programs the server runs; the Nix package passes absolute paths.
   WL_PASTE ?= wl-paste
   WL_COPY  ?= wl-copy
@@ -46,6 +48,25 @@ $(BUILD)/grabkvm-client: $(BUILD)/client_macos.o $(BUILD)/clipboard_macos.o $(BU
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS) \
 	  -framework ApplicationServices -framework AppKit -framework CoreFoundation
 
+# Static analysis: cppcheck, the clang analyzer (scan-build), and GCC's
+# -fanalyzer when the compiler is GCC. Fails on any finding.
+analyze:
+	cppcheck --quiet --error-exitcode=1 --enable=warning,performance,portability \
+	  --inline-suppr --language=c --std=c11 -U__cplusplus -UMONOCYPHER_CPP_NAMESPACE -Isrc $(shell pkg-config --cflags monocypher) $(SRCS)
+	$(MAKE) clean
+	scan-build --status-bugs $(MAKE) all
+	@if $(CC) --version | grep -q GCC; then \
+	  for f in $(SRCS); do $(CC) $(CFLAGS) -fanalyzer -Werror -c -o /dev/null $$f || exit 1; done; \
+	  echo "gcc -fanalyzer: clean"; fi
+
+# The program must not call the allocator itself. (libc and the macOS
+# frameworks still allocate internally; see README.)
+ALLOC_FUNCS := malloc|calloc|realloc|reallocarray|free|strdup|strndup|aligned_alloc|posix_memalign|asprintf|vasprintf|getline|getdelim
+check-alloc: all
+	@if nm -u $(BUILD)/*.o | grep -E '(^| )_?($(ALLOC_FUNCS))$$'; then \
+	  echo "check-alloc: allocator calls found (above)"; exit 1; fi
+	@echo "check-alloc: no allocator calls in our objects"
+
 install: all
 	mkdir -p $(DESTDIR)$(PREFIX)/bin
 	cp $(TARGETS) $(DESTDIR)$(PREFIX)/bin/
@@ -53,4 +74,4 @@ install: all
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all asan install clean
+.PHONY: all asan analyze check-alloc install clean

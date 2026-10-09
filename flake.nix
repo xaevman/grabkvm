@@ -48,9 +48,12 @@
             pkgs.gnumake
             pkgs.pkg-config
             (monocypherFor pkgs)
+            pkgs.cppcheck       # make analyze
+            pkgs.clang-analyzer # make analyze (scan-build)
           ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             pkgs.wl-clipboard # server shells out to wl-paste / wl-copy
             pkgs.evtest       # handy for checking which /dev/input devices are which
+            pkgs.valgrind     # make check-heap
           ];
         };
       });

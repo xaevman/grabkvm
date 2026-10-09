@@ -77,6 +77,15 @@ make            # Linux: server + dump; macOS: client + dump
 
 Run from `build/`, the macOS client needs Accessibility permission for your terminal.
 
+Checks (all tools come from the dev shell):
+
+| Command | What it checks |
+|---|---|
+| `make analyze` | Static analysis: cppcheck, the clang analyzer (scan-build), and `gcc -fanalyzer` on Linux. Fails on any finding |
+| `make check-alloc` | Our object files reference no allocator (`malloc`, `free`, `strdup`, ...) |
+| `make asan` | Rebuild with AddressSanitizer + UBSan for runtime checks |
+| `valgrind ./build/grabkvm-server ...` | Linux: heap use and leaks. Total allocations should stay the same however long it runs |
+
 Memory: each side keeps exactly one connection with fixed buffers (about 3 MB, mostly for
 the 1 MB clipboard limit), and the program itself never calls `malloc`. The input path
 allocates nothing on Linux. On macOS each injected event is a CoreGraphics object
@@ -86,8 +95,6 @@ and the clipboard goes through AppKit, so those allocations happen inside the OS
 
 `grabkvm-dump HOST` builds on Linux too. It connects like the client and prints every event.
 Type `clip some text` to send clipboard text.
-
-`make asan` builds with AddressSanitizer + UBSan.
 
 ## Known limits
 

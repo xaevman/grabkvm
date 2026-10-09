@@ -79,7 +79,13 @@ static int clip_fd = -1;
 static pid_t clip_pid;
 static double clip_started, clip_retry_at;
 static int clip_failing;
-static uint8_t clip_last[32]; // hash of the last text sent or received, to stop echo loops
+// Echo suppression. Each text we set from the client shows up once more from
+// wl-paste; those hashes wait here until that echo arrives (or they expire).
+// Several can be in flight when the clipboard changes quickly.
+#define CLIP_PENDING   8
+#define CLIP_ECHO_WAIT 5.0
+static struct { uint8_t hash[32]; double at; } clip_pending[CLIP_PENDING];
+static uint8_t clip_last[32]; // last text sent, so repeat notifications aren't resent
 
 // ---------------------------------------------------------------- device discovery
 
@@ -306,6 +312,8 @@ static void flush_frame(device *dv)
     if (state == REMOTE && client_ok) {
         uint8_t buf[FRAME_EVENTS * WIRE_EVENT_SIZE];
         for (int i = 0; i < dv->nframe; i++) wire_event_put(buf + i * WIRE_EVENT_SIZE, &dv->frame[i]);
+        // nframe > 0 here, so the loop above filled buf.
+        // cppcheck-suppress uninitvar
         if (conn_send(&client, MSG_INPUT, buf, (size_t)dv->nframe * WIRE_EVENT_SIZE) < 0)
             drop_client("send failed");
     }
@@ -436,7 +444,16 @@ static void clip_local_changed(const uint8_t *text, size_t len)
 {
     uint8_t h[32];
     crypto_blake2b(h, 32, text, len);
-    if (memcmp(h, clip_last, 32) == 0) return; // our own write echoing back
+    double t = now_sec();
+    for (int i = 0; i < CLIP_PENDING; i++) {
+        if (clip_pending[i].at > 0 && t - clip_pending[i].at < CLIP_ECHO_WAIT &&
+            memcmp(h, clip_pending[i].hash, 32) == 0) {
+            clip_pending[i].at = 0; // our own write echoing back
+            memcpy(clip_last, h, 32);
+            return;
+        }
+    }
+    if (memcmp(h, clip_last, 32) == 0) return;
     memcpy(clip_last, h, 32);
     if (!client_ok || len == 0) return;
     if (len > CLIP_MAX) { logmsg("clipboard too large to sync (%zu bytes)", len); return; }
@@ -494,7 +511,12 @@ static void handle_clip(void)
 
 static void clip_set(const uint8_t *text, size_t len)
 {
-    crypto_blake2b(clip_last, 32, text, len);
+    // Remember it in the oldest slot.
+    int slot = 0;
+    for (int i = 1; i < CLIP_PENDING; i++)
+        if (clip_pending[i].at < clip_pending[slot].at) slot = i;
+    crypto_blake2b(clip_pending[slot].hash, 32, text, len);
+    clip_pending[slot].at = now_sec();
     int p[2];
     if (pipe2(p, O_CLOEXEC) < 0) return;
     pid_t pid = fork();
