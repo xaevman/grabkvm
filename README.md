@@ -21,45 +21,66 @@ Switching is hotkey-only; the Mac cursor just stops at its screen edges.
 
 If the server dies, the kernel drops the grab, so you can never be locked out.
 
-## Setup
+## Install (runs at login)
 
-Dependencies come from the Nix flake via direnv; nothing is installed globally.
+Both machines install the package from this flake into their Nix profile, then
+register it as a per-user service with the built-in `install` subcommand. Arguments
+after `install` are passed to the service. `uninstall` removes it. To update:
+`nix profile upgrade grabkvm`, then restart the service.
 
 ### Linux (server)
 
 ```sh
-sudo usermod -aG input $USER    # one-time: read /dev/input; log out and back in
-cd grabkvm                      # direnv loads the dev shell
-make
-./build/grabkvm-server -l       # check which devices it will capture
-./build/grabkvm-server -g       # create ~/.config/grabkvm/psk
-./build/grabkvm-server -x Launchkey  # run; -x skips devices by name
+sudo usermod -aG input $USER          # one-time: read /dev/input; then log out and back in
+nix profile add github:xaevman/grabkvm
+grabkvm-server -l                     # check which devices it will capture
+grabkvm-server -g                     # create ~/.config/grabkvm/psk (first time only)
+grabkvm-server install -x Launchkey   # systemd user service, starts with the desktop
+journalctl --user -u grabkvm-server -f
 ```
 
 The `input` group lets any of your processes read every keystroke. That is what this
-tool needs, but be aware of it.
+tool needs, but be aware of it. The systemd user manager only picks the group up after
+a full logout (or reboot); until then the service logs "no usable input devices".
 
 Clipboard sync needs the compositor's data-control protocol. It works on current COSMIC
 as-is; on older versions set `COSMIC_DATA_CONTROL_ENABLED=1` in the session environment.
-The server logs a message and carries on without clipboard sync if it is unavailable.
+Without it the server keeps running and retries the clipboard watcher every 5 seconds.
 
 ### macOS (client)
-
-Needs Nix + direnv on the Mac too:
 
 ```sh
 mkdir -p ~/.config/grabkvm && chmod 700 ~/.config/grabkvm
 scp linuxbox:.config/grabkvm/psk ~/.config/grabkvm/psk && chmod 600 ~/.config/grabkvm/psk
-git clone git@github.com:xaevman/grabkvm.git && cd grabkvm && make
-./build/grabkvm-client linuxbox.local
+nix profile add github:xaevman/grabkvm   # older Nix: nix profile install
+grabkvm-client install linuxbox.local    # LaunchAgent, starts at login
+tail -f ~/Library/Logs/grabkvm-client.log
 ```
 
-The first run asks for **Accessibility** permission (System Settings > Privacy &
-Security > Accessibility). Grant it to the terminal you run it from, then restart the
-client. Rebuilding can make macOS ask again.
+As a LaunchAgent the client needs **Accessibility** permission for the binary itself, not
+your terminal: System Settings > Privacy & Security > Accessibility, add the path the
+install step prints. A Nix upgrade replaces the binary, so remove and re-add it then.
 
 Client options: `-m 1.5` mouse speed, `-w 60` scroll pixels per notch, `-s` swap
 Ctrl/Cmd, `-v` verbose.
+
+## Development
+
+Dependencies come from the Nix flake via direnv; nothing is installed globally.
+
+```sh
+cd grabkvm      # direnv loads the dev shell
+make            # Linux: server + dump; macOS: client + dump
+./build/grabkvm-server -x Launchkey -v
+./build/grabkvm-client -v linuxbox.local
+```
+
+Run from `build/`, the macOS client needs Accessibility permission for your terminal.
+
+Memory: each side keeps exactly one connection with fixed buffers (about 3 MB, mostly for
+the 1 MB clipboard limit), and the program itself never calls `malloc`. The input path
+allocates nothing on Linux. On macOS each injected event is a CoreGraphics object
+and the clipboard goes through AppKit, so those allocations happen inside the OS.
 
 ## Testing without the Mac
 
@@ -77,4 +98,4 @@ Type `clip some text` to send clipboard text.
 - macOS Secure Input (password fields, some terminals) and the login window block
   injected keystrokes.
 - The Mac has no way to grab input itself; it only receives.
-- With flakes, if you `git init` here, `git add` new files or the flake won't see them.
+- The flake only sees files tracked by git: `git add` new files before building.

@@ -7,6 +7,7 @@
 // Ctrl+Alt+Left   take input back (always handled locally, even if the client is gone)
 #define _GNU_SOURCE
 #include "proto.h"
+#include "service.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -60,8 +61,24 @@ static const char *excludes[MAX_EXCLUDES];
 static int nexcludes;
 static int verbose;
 
+// Helper programs; the Nix package build bakes in absolute store paths.
+#ifndef WL_PASTE
+#define WL_PASTE "wl-paste"
+#endif
+#ifndef WL_COPY
+#define WL_COPY "wl-copy"
+#endif
+#ifndef BASE64
+#define BASE64 "base64"
+#endif
+
+#define CLIP_B64_MAX (4 * ((CLIP_MAX + 2) / 3))
+#define CLIP_RETRY   5.0
+
 static int clip_fd = -1;
 static pid_t clip_pid;
+static double clip_started, clip_retry_at;
+static int clip_failing;
 static uint8_t clip_last[32]; // hash of the last text sent or received, to stop echo loops
 
 // ---------------------------------------------------------------- device discovery
@@ -395,16 +412,21 @@ static void clip_start(void)
     if (pid == 0) {
         prctl(PR_SET_PDEATHSIG, SIGTERM);
         dup2(p[1], 1);
+        if (clip_failing) { // its error was already shown once; keep retries quiet
+            int devnull = open("/dev/null", O_WRONLY);
+            dup2(devnull, 2);
+        }
         // One base64 line per clipboard change.
-        execlp("wl-paste", "wl-paste", "--no-newline", "--type", "text", "--watch",
-               "sh", "-c", "base64 -w0; echo", (char *)NULL);
-        fprintf(stderr, "exec wl-paste: %s\n", strerror(errno));
+        execlp(WL_PASTE, "wl-paste", "--no-newline", "--type", "text", "--watch",
+               "/bin/sh", "-c", BASE64 " -w0; echo", (char *)NULL);
+        fprintf(stderr, "exec %s: %s\n", WL_PASTE, strerror(errno));
         _exit(127);
     }
     close(p[1]);
     if (pid < 0) { close(p[0]); return; }
     clip_pid = pid;
     clip_fd = p[0];
+    clip_started = now_sec();
     fcntl(clip_fd, F_SETFL, O_NONBLOCK);
     struct epoll_event ev = { .events = EPOLLIN, .data.u32 = TAG_CLIP };
     epoll_ctl(epfd, EPOLL_CTL_ADD, clip_fd, &ev);
@@ -424,41 +446,45 @@ static void clip_local_changed(const uint8_t *text, size_t len)
 
 static void handle_clip(void)
 {
-    static char *line;
-    static size_t len, cap;
+    // One base64 line, decoded in place (output never overtakes input).
+    static char line[CLIP_B64_MAX];
+    static size_t len;
     static int overflow;
     char buf[65536];
     for (;;) {
         ssize_t n = read(clip_fd, buf, sizeof buf);
         if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
-            logmsg("wl-paste exited; clipboard sync disabled. COSMIC needs "
-                   "COSMIC_DATA_CONTROL_ENABLED=1 in the session environment.");
+            // Usually the session isn't up yet or the compositor restarted.
+            // A watcher that dies right away means data-control is unavailable.
+            if (now_sec() - clip_started < 2.0) {
+                if (!clip_failing)
+                    logmsg("clipboard watcher (wl-paste) failed; retrying every %.0fs. On older "
+                           "COSMIC set COSMIC_DATA_CONTROL_ENABLED=1 in the session environment.",
+                           CLIP_RETRY);
+                clip_failing = 1;
+            } else {
+                logmsg("clipboard watcher exited; restarting");
+                clip_failing = 0;
+            }
             epoll_ctl(epfd, EPOLL_CTL_DEL, clip_fd, NULL);
             close(clip_fd);
             clip_fd = -1;
-            waitpid(clip_pid, NULL, WNOHANG);
+            waitpid(clip_pid, NULL, 0);
+            clip_retry_at = now_sec() + (clip_failing ? CLIP_RETRY : 0.5);
+            crypto_wipe(line, len);
+            len = 0;
+            overflow = 0;
             return;
         }
         if (n < 0) return;
         for (ssize_t i = 0; i < n; i++) {
             if (buf[i] != '\n') {
-                if (overflow) continue;
-                if (len == cap) {
-                    if (cap >= CLIP_MAX * 2) { overflow = 1; continue; }
-                    cap = cap ? cap * 2 : 4096;
-                    line = realloc(line, cap);
-                }
-                line[len++] = buf[i];
+                if (len < sizeof line) line[len++] = buf[i];
+                else overflow = 1;
                 continue;
             }
             if (overflow) logmsg("clipboard too large to sync");
-            else {
-                uint8_t *text = malloc(len + 1);
-                size_t tlen = b64_decode(line, len, text);
-                clip_local_changed(text, tlen);
-                crypto_wipe(text, tlen);
-                free(text);
-            }
+            else clip_local_changed((uint8_t *)line, b64_decode(line, len, (uint8_t *)line));
             crypto_wipe(line, len);
             len = 0;
             overflow = 0;
@@ -479,7 +505,7 @@ static void clip_set(const uint8_t *text, size_t len)
         dup2(p[0], 0);
         dup2(devnull, 1);
         dup2(devnull, 2);
-        execlp("wl-copy", "wl-copy", "--type", "text/plain;charset=utf-8", (char *)NULL);
+        execlp(WL_COPY, "wl-copy", "--type", "text/plain;charset=utf-8", (char *)NULL);
         _exit(127);
     }
     close(p[0]);
@@ -503,12 +529,10 @@ static void handle_listen(void)
     int fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
     if (fd < 0) return;
     if (client.fd >= 0) drop_client("replaced by new connection");
-    conn_t c;
-    if (conn_handshake(&c, fd, g_psk, 1) < 0) {
+    if (conn_handshake(&client, fd, g_psk, 1) < 0) {
         close(fd);
         return;
     }
-    client = c;
     client_ok = 1;
     struct epoll_event ev = { .events = EPOLLIN, .data.u32 = TAG_CLIENT };
     epoll_ctl(epfd, EPOLL_CTL_ADD, client.fd, &ev);
@@ -541,6 +565,8 @@ static void usage(void)
 {
     fprintf(stderr,
             "usage: grabkvm-server [options]\n"
+            "       grabkvm-server install [options]   start at login (systemd user service)\n"
+            "       grabkvm-server uninstall\n"
             "  -p PORT    listen port (default %s)\n"
             "  -b ADDR    bind address (default all)\n"
             "  -K FILE    pre-shared key file (default %s)\n"
@@ -554,7 +580,13 @@ static void usage(void)
 int main(int argc, char **argv)
 {
     const char *port = GRABKVM_DEFAULT_PORT, *bind_addr = NULL, *keyfile = NULL;
-    int list = 0, gen = 0;
+    int list = 0, gen = 0, install = 0;
+    if (argc > 1 && strcmp(argv[1], "uninstall") == 0) return service_uninstall("grabkvm-server");
+    if (argc > 1 && strcmp(argv[1], "install") == 0) {
+        install = 1;
+        argc--;
+        argv++;
+    }
     int opt;
     while ((opt = getopt(argc, argv, "p:b:K:gx:lvh")) != -1) {
         switch (opt) {
@@ -570,11 +602,16 @@ int main(int argc, char **argv)
         default: usage(); return 2;
         }
     }
+    if (install && (gen || list)) { usage(); return 2; }
     if (gen) return psk_generate(keyfile) < 0;
     if (list) { list_devices(); return 0; }
 
     uint8_t psk[32];
     if (psk_load(keyfile, psk) < 0) return 1;
+    if (install) {
+        crypto_wipe(psk, sizeof psk);
+        return service_install("grabkvm-server", argc - 1, argv + 1);
+    }
     g_psk = psk;
 
     signal(SIGPIPE, SIG_IGN);
@@ -617,5 +654,6 @@ int main(int argc, char **argv)
             }
         }
         if (client_ok && conn_keepalive(&client) < 0) drop_client("timeout");
+        if (clip_fd < 0 && now_sec() >= clip_retry_at) clip_start();
     }
 }

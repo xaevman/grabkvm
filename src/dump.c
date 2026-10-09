@@ -31,7 +31,7 @@ int main(int argc, char **argv)
 
     int fd = tcp_connect(argv[optind], port, 5.0);
     if (fd < 0) { logmsg("connect: %s", strerror(errno)); return 1; }
-    conn_t c;
+    static conn_t c;
     if (conn_handshake(&c, fd, psk, 0) < 0) { close(fd); return 1; }
     logmsg("connected");
 

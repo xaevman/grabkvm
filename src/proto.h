@@ -44,15 +44,17 @@ typedef struct {
 void wire_event_put(uint8_t *dst, const wire_event *ev);
 void wire_event_get(wire_event *ev, const uint8_t *src);
 
+// One connection, buffers included (~3 MB, so keep it static, not on the stack).
+// Each side has exactly one, so nothing is allocated per connection.
 typedef struct {
     int      fd;
     uint8_t  tx_key[32], rx_key[32];
     uint64_t tx_ctr, rx_ctr;
-    uint8_t *in;        // raw bytes received but not yet consumed
     size_t   in_len;
-    uint8_t *plain;     // last decrypted message
-    uint8_t *out;       // frame being sent
     double   last_rx, last_tx;
+    uint8_t  in[FRAME_HDR + MSG_MAX];  // raw bytes received but not yet consumed
+    uint8_t  plain[MSG_MAX];           // last decrypted message
+    uint8_t  out[FRAME_HDR + MSG_MAX]; // frame being sent
 } conn_t;
 
 // Load a 32-byte pre-shared key stored as 64 hex characters.

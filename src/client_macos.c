@@ -2,6 +2,7 @@
 // macOS with CGEventPost, and keeps the clipboard in sync.
 // Needs the Accessibility permission (System Settings > Privacy & Security).
 #include "proto.h"
+#include "service.h"
 #include "evdev_codes.h"
 
 #include <ApplicationServices/ApplicationServices.h>
@@ -17,7 +18,7 @@
 
 // clipboard_macos.m
 long   clip_change_count(void);
-char  *clip_get_text(size_t *len);
+long   clip_get_text(char *buf, size_t cap);
 void   clip_set_text(const char *text, size_t len);
 double double_click_interval(void);
 
@@ -354,21 +355,19 @@ static void clip_poll(void)
     long cc = clip_change_count();
     if (cc == clip_cc) return;
     clip_cc = cc;
-    size_t len = 0;
-    char *text = clip_get_text(&len);
-    if (!text) return;
+    static char text[CLIP_MAX];
+    long n = clip_get_text(text, sizeof text);
+    if (n == -2) logmsg("clipboard too large to sync");
+    if (n <= 0) return;
+    size_t len = (size_t)n;
     uint8_t h[32];
     crypto_blake2b(h, 32, (const uint8_t *)text, len);
-    if (memcmp(h, clip_last, 32) != 0 && len > 0) {
+    if (memcmp(h, clip_last, 32) != 0) {
         memcpy(clip_last, h, 32);
-        if (len > CLIP_MAX) logmsg("clipboard too large to sync (%zu bytes)", len);
-        else {
-            if (verbose) logmsg("clipboard -> server (%zu bytes)", len);
-            conn_send(&conn, MSG_CLIPBOARD, text, len);
-        }
+        if (verbose) logmsg("clipboard -> server (%zu bytes)", len);
+        conn_send(&conn, MSG_CLIPBOARD, text, len);
     }
     crypto_wipe(text, len);
-    free(text);
 }
 
 static void clip_received(const uint8_t *text, size_t len)
@@ -424,6 +423,8 @@ static void usage(void)
 {
     fprintf(stderr,
             "usage: grabkvm-client [options] SERVER\n"
+            "       grabkvm-client install [options] SERVER   start at login (LaunchAgent)\n"
+            "       grabkvm-client uninstall\n"
             "  -p PORT    server port (default %s)\n"
             "  -K FILE    pre-shared key file (default %s)\n"
             "  -m SPEED   mouse speed multiplier (default 1.0)\n"
@@ -436,6 +437,13 @@ static void usage(void)
 int main(int argc, char **argv)
 {
     const char *port = GRABKVM_DEFAULT_PORT, *keyfile = NULL;
+    int install = 0;
+    if (argc > 1 && strcmp(argv[1], "uninstall") == 0) return service_uninstall("grabkvm-client");
+    if (argc > 1 && strcmp(argv[1], "install") == 0) {
+        install = 1;
+        argc--;
+        argv++;
+    }
     int opt;
     while ((opt = getopt(argc, argv, "p:K:m:w:svh")) != -1) {
         switch (opt) {
@@ -453,6 +461,10 @@ int main(int argc, char **argv)
 
     uint8_t psk[32];
     if (psk_load(keyfile, psk) < 0) return 1;
+    if (install) {
+        crypto_wipe(psk, sizeof psk);
+        return service_install("grabkvm-client", argc - 1, argv + 1);
+    }
 
     const void *keys[] = { kAXTrustedCheckOptionPrompt };
     const void *vals[] = { kCFBooleanTrue };

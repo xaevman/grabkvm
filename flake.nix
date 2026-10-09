@@ -24,6 +24,24 @@
           pkgs.monocypher;
     in
     {
+      # Linux gets grabkvm-server, macOS gets grabkvm-client; both get grabkvm-dump.
+      packages = forAll (pkgs: {
+        default = pkgs.stdenv.mkDerivation {
+          pname = "grabkvm";
+          version = "0.2.0";
+          src = self;
+          nativeBuildInputs = [ pkgs.pkg-config ];
+          buildInputs = [ (monocypherFor pkgs) ];
+          makeFlags = [ "PREFIX=${placeholder "out"}" ]
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+              "WL_PASTE=${pkgs.wl-clipboard}/bin/wl-paste"
+              "WL_COPY=${pkgs.wl-clipboard}/bin/wl-copy"
+              "BASE64=${pkgs.coreutils}/bin/base64"
+            ];
+          meta.mainProgram = if pkgs.stdenv.hostPlatform.isLinux then "grabkvm-server" else "grabkvm-client";
+        };
+      });
+
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
           packages = [

@@ -324,8 +324,10 @@ static void derive(uint8_t out[32], const uint8_t psk[32], const char *label,
 
 int conn_handshake(conn_t *c, int fd, const uint8_t psk[32], int is_server)
 {
-    memset(c, 0, sizeof *c);
+    // Reset everything but the (large) buffers.
     c->fd = -1;
+    c->tx_ctr = c->rx_ctr = 0;
+    c->in_len = 0;
     tune_socket(fd);
     set_nonblock(fd, 1);
 
@@ -361,10 +363,6 @@ int conn_handshake(conn_t *c, int fd, const uint8_t psk[32], int is_server)
     crypto_wipe(s2c, 32);
     crypto_wipe(c2s, 32);
 
-    c->in = malloc(FRAME_HDR + MSG_MAX);
-    c->plain = malloc(MSG_MAX);
-    c->out = malloc(FRAME_HDR + MSG_MAX);
-    if (!c->in || !c->plain || !c->out) goto out;
     c->fd = fd;
     c->last_rx = c->last_tx = now_sec();
 
@@ -476,11 +474,7 @@ void conn_close(conn_t *c)
     c->fd = -1;
     crypto_wipe(c->tx_key, 32);
     crypto_wipe(c->rx_key, 32);
-    if (c->plain) crypto_wipe(c->plain, MSG_MAX);
-    free(c->in);
-    free(c->plain);
-    free(c->out);
-    c->in = c->plain = c->out = NULL;
+    crypto_wipe(c->plain, sizeof c->plain); // may hold clipboard text
     c->in_len = 0;
 }
 

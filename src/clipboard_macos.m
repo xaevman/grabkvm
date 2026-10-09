@@ -1,7 +1,6 @@
 // The few AppKit calls the client needs, kept out of the C code.
 #import <AppKit/AppKit.h>
 
-#include <stdlib.h>
 #include <string.h>
 
 long clip_change_count(void)
@@ -11,20 +10,18 @@ long clip_change_count(void)
     }
 }
 
-// Returns malloc'd UTF-8 text, or NULL if the clipboard holds no text.
-char *clip_get_text(size_t *len)
+// Copies the clipboard's text as UTF-8 into buf. Returns its length,
+// -1 if the clipboard holds no text, or -2 if it doesn't fit.
+long clip_get_text(char *buf, size_t cap)
 {
     @autoreleasepool {
         NSString *s = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
-        if (!s) return NULL;
+        if (!s) return -1;
         NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
-        if (!d) return NULL;
-        char *out = malloc(d.length + 1);
-        if (!out) return NULL;
-        memcpy(out, d.bytes, d.length);
-        out[d.length] = 0;
-        *len = d.length;
-        return out;
+        if (!d) return -1;
+        if (d.length > cap) return -2;
+        memcpy(buf, d.bytes, d.length);
+        return (long)d.length;
     }
 }
 
