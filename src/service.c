@@ -30,6 +30,15 @@ static int run(char *const argv[])
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+// Replace this process with argv (used to hand the terminal to a log viewer).
+static int exec_argv(char *const argv[])
+{
+    fflush(stdout);
+    execvp(argv[0], argv);
+    logmsg("cannot run %s: %s", argv[0], strerror(errno));
+    return 1;
+}
+
 static int mkdirs(const char *path)
 {
     char dir[PATH_MAX + 2];
@@ -190,6 +199,19 @@ int service_uninstall(const char *name)
     return 0;
 }
 
+int service_status(const char *name, int follow)
+{
+    char label[128], log[PATH_MAX];
+    snprintf(label, sizeof label, LABEL_PREFIX "%s", name);
+    snprintf(log, sizeof log, "%s/Library/Logs/%s.log", home(), name);
+    char *list[] = { "launchctl", "list", label, NULL };
+    if (run(list) != 0) printf("%s is not loaded (run: %s install ...)\n", label, name);
+    printf("\n==> %s <==\n", log);
+    char *tail_once[] = { "tail", "-n", "20", log, NULL };
+    char *tail_follow[] = { "tail", "-n", "20", "-F", log, NULL };
+    return exec_argv(follow ? tail_follow : tail_once);
+}
+
 #else
 // ---------------------------------------------------------------- systemd
 
@@ -273,5 +295,18 @@ int service_uninstall(const char *name)
     run(reload);
     logmsg("removed %s", unit);
     return 0;
+}
+int service_status(const char *name, int follow)
+{
+    char svc[128];
+    snprintf(svc, sizeof svc, "%s.service", name);
+    if (!follow) {
+        char *status[] = { "systemctl", "--user", "status", "--no-pager", "-n", "20", svc, NULL };
+        return exec_argv(status);
+    }
+    char *status[] = { "systemctl", "--user", "status", "--no-pager", "-n", "0", svc, NULL };
+    run(status);
+    char *journal[] = { "journalctl", "--user", "-u", svc, "-n", "20", "-f", NULL };
+    return exec_argv(journal);
 }
 #endif
