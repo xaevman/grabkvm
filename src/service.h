@@ -11,3 +11,4 @@ int service_uninstall(const char *name);
 // Show whether the service is running and the end of its log; with follow,
 // keep printing new log lines. Only returns on error.
 int service_status(const char *name, int follow);
+int service_restart(const char *name);

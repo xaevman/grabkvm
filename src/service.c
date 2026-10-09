@@ -199,6 +199,19 @@ int service_uninstall(const char *name)
     return 0;
 }
 
+int service_restart(const char *name)
+{
+    char target[256];
+    snprintf(target, sizeof target, "gui/%d/" LABEL_PREFIX "%s", (int)getuid(), name);
+    char *kick[] = { "launchctl", "kickstart", "-k", target, NULL };
+    if (run(kick) != 0) {
+        logmsg("restart failed; is it installed? (%s install ...)", name);
+        return 1;
+    }
+    logmsg("restarted %s", name);
+    return 0;
+}
+
 int service_status(const char *name, int follow)
 {
     char label[128], log[PATH_MAX];
@@ -296,6 +309,16 @@ int service_uninstall(const char *name)
     logmsg("removed %s", unit);
     return 0;
 }
+int service_restart(const char *name)
+{
+    char svc[128];
+    snprintf(svc, sizeof svc, "%s.service", name);
+    char *restart[] = { "systemctl", "--user", "restart", svc, NULL };
+    if (run(restart) != 0) return 1;
+    logmsg("restarted %s", name);
+    return 0;
+}
+
 int service_status(const char *name, int follow)
 {
     char svc[128];

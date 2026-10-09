@@ -425,6 +425,7 @@ static void usage(void)
             "usage: grabkvm-client [options] SERVER\n"
             "       grabkvm-client install [options] SERVER   start at login (LaunchAgent)\n"
             "       grabkvm-client uninstall\n"
+            "       grabkvm-client restart\n"
             "       grabkvm-client status [-f]                service state and log tail (-f: follow)\n"
             "  -p PORT    server port (default %s)\n"
             "  -K FILE    pre-shared key file (default %s)\n"
@@ -440,6 +441,7 @@ int main(int argc, char **argv)
     const char *port = GRABKVM_DEFAULT_PORT, *keyfile = NULL;
     int install = 0;
     if (argc > 1 && strcmp(argv[1], "uninstall") == 0) return service_uninstall("grabkvm-client");
+    if (argc > 1 && strcmp(argv[1], "restart") == 0) return service_restart("grabkvm-client");
     if (argc > 1 && strcmp(argv[1], "status") == 0)
         return service_status("grabkvm-client", argc > 2 && strcmp(argv[2], "-f") == 0);
     if (argc > 1 && strcmp(argv[1], "install") == 0) {

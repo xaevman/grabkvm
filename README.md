@@ -26,8 +26,9 @@ If the server dies, the kernel drops the grab, so you can never be locked out.
 Both machines install the package from this flake into their Nix profile, then
 register it as a per-user service with the built-in `install` subcommand. Arguments
 after `install` are passed to the service. `status` shows whether it is running and the
-end of its log (`status -f` follows the log), and `uninstall` removes it. To update:
-`nix profile upgrade grabkvm`, then restart the service.
+end of its log (`status -f` follows the log), `restart` restarts it, and `uninstall`
+removes it. To update:
+`nix profile upgrade grabkvm`, then `grabkvm-server restart` / `grabkvm-client restart`.
 
 ### Linux (server)
 
