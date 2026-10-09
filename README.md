@@ -28,7 +28,8 @@ register it as a per-user service with the built-in `install` subcommand. Argume
 after `install` are passed to the service. `status` shows whether it is running and the
 end of its log (`status -f` follows the log), `restart` restarts it, and `uninstall`
 removes it. To update:
-`nix profile upgrade grabkvm`, then `grabkvm-server restart` / `grabkvm-client restart`.
+`nix profile upgrade grabkvm --refresh` (Nix otherwise reuses a fetch for up to an
+hour), then `grabkvm-server restart` / `grabkvm-client restart`.
 
 ### Linux (server)
 
