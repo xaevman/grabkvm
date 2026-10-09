@@ -7,6 +7,21 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin" ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+
+      # nixpkgs marks monocypher Linux-only because its makefile links the shared library
+      # with GNU ld's -soname. On macOS build and install only the static library.
+      monocypherFor = pkgs:
+        if pkgs.stdenv.hostPlatform.isDarwin then
+          pkgs.monocypher.overrideAttrs (old: {
+            postPatch = (old.postPatch or "") + ''
+              substituteInPlace makefile \
+                --replace-fail 'library: static-library dynamic-library' 'library: static-library' \
+                --replace-fail 'lib/libmonocypher.a lib/libmonocypher.so*' 'lib/libmonocypher.a'
+            '';
+            meta = old.meta // { platforms = pkgs.lib.platforms.unix; };
+          })
+        else
+          pkgs.monocypher;
     in
     {
       devShells = forAll (pkgs: {
@@ -14,7 +29,7 @@
           packages = [
             pkgs.gnumake
             pkgs.pkg-config
-            pkgs.monocypher
+            (monocypherFor pkgs)
           ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             pkgs.wl-clipboard # server shells out to wl-paste / wl-copy
             pkgs.evtest       # handy for checking which /dev/input devices are which
