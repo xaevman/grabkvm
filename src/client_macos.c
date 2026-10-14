@@ -172,6 +172,8 @@ static void handle_key(int code, int value)
 // ---------------------------------------------------------------- mouse
 
 static CGPoint cur;
+static double  server_frac;  // server cursor travel per count, in screen widths (0 = unknown)
+static double  screen_width; // width of the display the cursor is on, in points
 static double  last_motion;
 static double  acc_x, acc_y, acc_v, acc_h;
 static int     buttons; // bit per button index 0..4
@@ -197,10 +199,18 @@ static int display_bounds(CGPoint p, CGRect *out)
     return 1;
 }
 
+// Points per mouse count: the same fraction of the screen as on the server, so
+// crossing either screen takes the same hand movement. -m scales on top.
+static double motion_scale(void)
+{
+    return server_frac > 0 && screen_width > 0 ? server_frac * screen_width * opt_speed : opt_speed;
+}
+
 static void handle_motion(int dx, int dy)
 {
-    acc_x += dx * opt_speed;
-    acc_y += dy * opt_speed;
+    double k = motion_scale();
+    acc_x += dx * k;
+    acc_y += dy * k;
     double mx = trunc(acc_x), my = trunc(acc_y);
     acc_x -= mx;
     acc_y -= my;
@@ -216,6 +226,7 @@ static void handle_motion(int dx, int dy)
         cur = system_cursor();
         if (!display_bounds(cur, &b)) b = CGDisplayBounds(CGMainDisplayID());
     }
+    screen_width = CGRectGetWidth(b);
     CGPoint np = CGPointMake(cur.x + mx, cur.y + my);
     if (!display_bounds(np, NULL)) {
         np.x = fmin(fmax(np.x, CGRectGetMinX(b)), CGRectGetMaxX(b) - 1);
@@ -393,12 +404,18 @@ static void session(void)
             int r;
             while ((r = conn_next(&conn, &type, &body, &len)) == 1) {
                 switch (type) {
-                case MSG_ENTER:
+                case MSG_ENTER: {
                     active = 1;
                     cur = system_cursor();
+                    CGRect b;
+                    if (!display_bounds(cur, &b)) b = CGDisplayBounds(CGMainDisplayID());
+                    screen_width = CGRectGetWidth(b);
+                    server_frac = len >= 4 ? (body[0] | body[1] << 8 | body[2] << 16 | (uint32_t)body[3] << 24) / 1e9 : 0;
                     last_motion = now_sec();
-                    logmsg("input -> mac");
+                    if (server_frac > 0) logmsg("input -> mac (%.2f points per mouse count)", motion_scale());
+                    else logmsg("input -> mac");
                     break;
+                }
                 case MSG_LEAVE:
                     if (active) logmsg("input -> server (hotkey)");
                     release_all();
@@ -429,7 +446,7 @@ static void usage(void)
             "       grabkvm-client status [-f]                service state and log tail (-f: follow)\n"
             "  -p PORT    server port (default %s)\n"
             "  -K FILE    pre-shared key file (default %s)\n"
-            "  -m SPEED   mouse speed multiplier (default 1.0)\n"
+            "  -m SPEED   mouse speed multiplier, on top of the server's speed (default 1.0)\n"
             "  -w PIXELS  scroll distance per wheel notch (default 40)\n"
             "  -s         swap Ctrl and Cmd\n"
             "  -v         verbose\n",

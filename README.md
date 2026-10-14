@@ -65,8 +65,14 @@ As a LaunchAgent the client needs **Accessibility** permission for the binary it
 your terminal: System Settings > Privacy & Security > Accessibility, add the path the
 install step prints. A Nix upgrade replaces the binary, so remove and re-add it then.
 
-Client options: `-m 1.5` mouse speed, `-w 60` scroll pixels per notch, `-s` swap
-Ctrl/Cmd, `-v` verbose.
+Client options: `-m 1.5` mouse speed multiplier, `-w 60` scroll pixels per notch, `-s`
+swap Ctrl/Cmd, `-v` verbose.
+
+Mouse speed follows the server automatically. With COSMIC's pointer acceleration set to
+flat, the server sends the fraction of its widest screen that one mouse count moves the cursor,
+and the client moves the same fraction of the Mac display the cursor is on, so crossing
+either screen takes the same hand movement. `-m` scales on top of that. With acceleration
+on, or without COSMIC, `-m` alone sets the speed in points per count.
 
 ## Development
 

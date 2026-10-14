@@ -282,6 +282,63 @@ static void go_local(const char *why)
     for (int i = 0; i < MAX_DEVS; i++) devs[i].nframe = 0;
 }
 
+// ---------------------------------------------------------------- pointer scale
+
+// How far the local cursor moves per mouse count, as a fraction of the widest
+// screen, so the client can match it on its own display. COSMIC only: reads
+// the libinput speed from its config and screen sizes from cosmic-randr.
+// Returns 0 when unknown (not COSMIC, or acceleration is on, so there is no
+// single factor).
+static double pointer_fraction(void)
+{
+    const char *xdg = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
+    char path[512];
+    if (xdg && *xdg) snprintf(path, sizeof path, "%s/cosmic/com.system76.CosmicComp/v1/input_default", xdg);
+    else if (home) snprintf(path, sizeof path, "%s/.config/cosmic/com.system76.CosmicComp/v1/input_default", home);
+    else return 0;
+
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[256];
+    int flat = 0;
+    double speed = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *s;
+        if (strstr(line, "profile:") && strstr(line, "Flat")) flat = 1;
+        if ((s = strstr(line, "speed:"))) speed = atof(s + 6);
+    }
+    fclose(f);
+    if (!flat) return 0;
+
+    // libinput's flat profile: logical pixels = counts * (1 + speed).
+    double factor = 1 + speed;
+    if (factor < 0.005) factor = 0.005;
+
+    f = popen("cosmic-randr list --kdl 2>/dev/null", "r");
+    if (!f) return 0;
+    double widest = 0, scale = 1;
+    int enabled = 0, rotated = 0, w = 0, h = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *s = line;
+        while (*s == ' ') s++;
+        if (strncmp(s, "output ", 7) == 0) {
+            enabled = strstr(s, "enabled=#true") != NULL;
+            scale = 1, rotated = 0, w = h = 0;
+        } else if (strncmp(s, "scale ", 6) == 0) {
+            scale = atof(s + 6);
+        } else if (strncmp(s, "transform ", 10) == 0) {
+            rotated = strstr(s, "90") || strstr(s, "270");
+        } else if (strncmp(s, "mode ", 5) == 0 && strstr(s, "current=#true")) {
+            sscanf(s + 5, "%d %d", &w, &h);
+        } else if (line[0] == '}' && enabled && w > 0 && scale > 0) {
+            double lw = (rotated ? h : w) / scale;
+            if (lw > widest) widest = lw;
+        }
+    }
+    pclose(f);
+    return widest > 0 ? factor / widest : 0;
+}
+
 static void go_remote(void)
 {
     for (int i = 0; i < MAX_DEVS; i++) {
@@ -290,8 +347,12 @@ static void go_remote(void)
         devs[i].nframe = 0;
     }
     state = REMOTE;
-    conn_send(&client, MSG_ENTER, NULL, 0);
-    logmsg("input -> client");
+    // Re-read each time so changes to the speed or displays apply on the next switch.
+    uint32_t frac = (uint32_t)(pointer_fraction() * 1e9 + 0.5);
+    uint8_t body[4] = { frac, frac >> 8, frac >> 16, frac >> 24 };
+    conn_send(&client, MSG_ENTER, body, sizeof body);
+    if (frac) logmsg("input -> client (pointer: %.1f%% of screen width per 100 counts)", frac / 1e5);
+    else logmsg("input -> client");
 }
 
 static void drop_client(const char *why)
