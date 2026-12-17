@@ -26,7 +26,9 @@ static int run(char *const argv[])
         return -1;
     }
     int status;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    pid_t r;
+    while ((r = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
+    if (r < 0) return -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
@@ -235,14 +237,17 @@ static void unit_path(const char *name, char out[PATH_MAX])
     else snprintf(out, PATH_MAX, "%s/.config/systemd/user/%s.service", home(), name);
 }
 
-// Quote one ExecStart word: "..." with C escapes, and % / $ doubled.
+// Quote one ExecStart word: "..." with C escapes, and % / $ doubled. Control
+// characters become \xHH so a newline can't start a new line of the unit.
 static void unit_quoted(FILE *f, const char *s)
 {
     fputc('"', f);
     for (; *s; s++) {
-        if (*s == '"' || *s == '\\') fputc('\\', f);
-        if (*s == '%' || *s == '$') fputc(*s, f);
-        fputc(*s, f);
+        unsigned char ch = (unsigned char)*s;
+        if (ch < 0x20 || ch == 0x7f) { fprintf(f, "\\x%02x", ch); continue; }
+        if (ch == '"' || ch == '\\') fputc('\\', f);
+        if (ch == '%' || ch == '$') fputc(ch, f);
+        fputc(ch, f);
     }
     fputc('"', f);
 }

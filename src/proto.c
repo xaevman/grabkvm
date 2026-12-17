@@ -282,26 +282,6 @@ static int write_all(int fd, const uint8_t *p, size_t n, double timeout)
     return 0;
 }
 
-static int read_all(int fd, uint8_t *p, size_t n, double timeout)
-{
-    double deadline = now_sec() + timeout;
-    while (n > 0) {
-        ssize_t r = recv(fd, p, n, 0);
-        if (r > 0) { p += r; n -= (size_t)r; continue; }
-        if (r == 0) { errno = ECONNRESET; return -1; }
-        if (errno == EINTR) continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            double left = deadline - now_sec();
-            if (left <= 0) { errno = ETIMEDOUT; return -1; }
-            struct pollfd pf = { .fd = fd, .events = POLLIN };
-            poll(&pf, 1, (int)(left * 1000) + 1);
-            continue;
-        }
-        return -1;
-    }
-    return 0;
-}
-
 // ---------------------------------------------------------------- frames
 
 static void make_nonce(uint8_t nonce[24], uint64_t ctr)
@@ -322,91 +302,131 @@ static void derive(uint8_t out[32], const uint8_t psk[32], const char *label,
     crypto_blake2b_final(&ctx, out);
 }
 
-int conn_handshake(conn_t *c, int fd, const uint8_t psk[32], int is_server)
+#define KEY_MSG    40  // magic + X25519 public key
+#define HELLO_MAX  256 // a HELLO frame longer than this is refused before decrypting
+
+int conn_hs_begin(conn_t *c, int fd, const uint8_t psk[32], int is_server)
 {
     // Reset everything but the (large) buffers.
     c->fd = -1;
+    c->hs = HS_DONE;
     c->tx_ctr = c->rx_ctr = 0;
-    c->in_len = 0;
+    c->in_off = c->in_len = 0;
     tune_socket(fd);
     set_nonblock(fd, 1);
 
-    uint8_t secret[32], mine[40], theirs[40], shared[32];
-    random_bytes(secret, 32);
+    random_bytes(c->hs_secret, 32);
+    crypto_x25519_public_key(c->hs_pub, c->hs_secret);
+    uint8_t mine[KEY_MSG];
     memcpy(mine, MAGIC, 8);
-    crypto_x25519_public_key(mine + 8, secret);
-
-    int rc = -1;
-    if (write_all(fd, mine, sizeof mine, HANDSHAKE_TIMEOUT) < 0 ||
-        read_all(fd, theirs, sizeof theirs, HANDSHAKE_TIMEOUT) < 0) {
+    memcpy(mine + 8, c->hs_pub, 32);
+    // 40 bytes on a fresh socket fit in the send buffer: this does not block.
+    if (write_all(fd, mine, sizeof mine, HANDSHAKE_TIMEOUT) < 0) {
         logmsg("handshake I/O failed: %s", strerror(errno));
-        goto out;
+        crypto_wipe(c->hs_secret, 32);
+        close(fd);
+        return -1;
     }
+    c->fd = fd;
+    c->psk = psk;
+    c->is_server = is_server;
+    c->hs = HS_KEY;
+    c->hs_deadline = now_sec() + HANDSHAKE_TIMEOUT;
+    c->last_rx = c->last_tx = now_sec();
+    return 0;
+}
+
+// Peer's key arrived: derive the session keys and send our HELLO.
+static int hs_got_key(conn_t *c)
+{
+    const uint8_t *theirs = c->in + c->in_off;
     if (memcmp(theirs, MAGIC, 8) != 0) {
         logmsg("peer is not speaking grabkvm protocol v%d", GRABKVM_PROTO_VERSION);
-        goto out;
+        return -1;
     }
-    crypto_x25519(shared, secret, theirs + 8);
+    uint8_t shared[32];
+    crypto_x25519(shared, c->hs_secret, theirs + 8);
+    crypto_wipe(c->hs_secret, 32);
     static const uint8_t zero[32];
     if (crypto_verify32(shared, zero) == 0) {
         logmsg("peer sent a degenerate public key");
-        goto out;
+        crypto_wipe(shared, 32);
+        return -1;
     }
-
-    const uint8_t *spub = is_server ? mine + 8 : theirs + 8;
-    const uint8_t *cpub = is_server ? theirs + 8 : mine + 8;
+    const uint8_t *spub = c->is_server ? c->hs_pub : theirs + 8;
+    const uint8_t *cpub = c->is_server ? theirs + 8 : c->hs_pub;
     uint8_t s2c[32], c2s[32];
-    derive(s2c, psk, "grabkvm v1 server->client", shared, spub, cpub);
-    derive(c2s, psk, "grabkvm v1 client->server", shared, spub, cpub);
-    memcpy(c->tx_key, is_server ? s2c : c2s, 32);
-    memcpy(c->rx_key, is_server ? c2s : s2c, 32);
+    derive(s2c, c->psk, "grabkvm v1 server->client", shared, spub, cpub);
+    derive(c2s, c->psk, "grabkvm v1 client->server", shared, spub, cpub);
+    memcpy(c->tx_key, c->is_server ? s2c : c2s, 32);
+    memcpy(c->rx_key, c->is_server ? c2s : s2c, 32);
     crypto_wipe(s2c, 32);
     crypto_wipe(c2s, 32);
+    crypto_wipe(shared, 32);
 
-    c->fd = fd;
-    c->last_rx = c->last_tx = now_sec();
+    c->in_off += KEY_MSG;
+    c->hs = HS_HELLO;
 
     uint8_t hello[4] = { GRABKVM_PROTO_VERSION, 0, 0, 0 };
-    if (conn_send(c, MSG_HELLO, hello, sizeof hello) < 0) goto out;
+    return conn_send(c, MSG_HELLO, hello, sizeof hello);
+}
+
+int conn_hs_step(conn_t *c)
+{
+    if (c->fd < 0 || c->hs == HS_DONE) return -1;
+    if (conn_fill(c) < 0) {
+        logmsg("peer closed during handshake (wrong key?)");
+        return -1;
+    }
+    if (c->hs == HS_KEY) {
+        if (c->in_len - c->in_off < KEY_MSG) return 0;
+        if (hs_got_key(c) < 0) return -1;
+    }
 
     // Wait for the peer's HELLO. A key mismatch shows up here as a MAC failure.
-    double deadline = now_sec() + HANDSHAKE_TIMEOUT;
-    for (;;) {
-        uint8_t type;
-        const uint8_t *body;
-        size_t len;
-        int got = conn_next(c, &type, &body, &len);
-        if (got < 0) {
-            logmsg("handshake failed: peer is using a different key");
-            goto out;
+    if (c->in_len - c->in_off >= 4) {
+        const uint8_t *f = c->in + c->in_off;
+        uint32_t L = (uint32_t)f[0] << 24 | (uint32_t)f[1] << 16 | (uint32_t)f[2] << 8 | f[3];
+        if (L > HELLO_MAX) {
+            logmsg("peer sent an oversized hello");
+            return -1;
         }
-        if (got == 1) {
-            if (type != MSG_HELLO || len < 4 || body[0] != GRABKVM_PROTO_VERSION) {
-                logmsg("peer sent an unexpected hello (version mismatch?)");
-                goto out;
-            }
+    }
+    uint8_t type;
+    const uint8_t *body;
+    size_t len;
+    int got = conn_next(c, &type, &body, &len);
+    if (got < 0) {
+        logmsg("handshake failed: peer is using a different key");
+        return -1;
+    }
+    if (got == 0) return 0;
+    if (type != MSG_HELLO || len < 4 || body[0] != GRABKVM_PROTO_VERSION) {
+        logmsg("peer sent an unexpected hello (version mismatch?)");
+        return -1;
+    }
+    c->hs = HS_DONE;
+    return 1;
+}
+
+int conn_handshake(conn_t *c, int fd, const uint8_t psk[32], int is_server)
+{
+    if (conn_hs_begin(c, fd, psk, is_server) < 0) return -1;
+    for (;;) {
+        double left = c->hs_deadline - now_sec();
+        struct pollfd pf = { .fd = c->fd, .events = POLLIN };
+        int r = left > 0 ? poll(&pf, 1, (int)(left * 1000) + 1) : 0;
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) {
+            logmsg("handshake timed out");
             break;
         }
-        double left = deadline - now_sec();
-        struct pollfd pf = { .fd = fd, .events = POLLIN };
-        if (left <= 0 || poll(&pf, 1, (int)(left * 1000) + 1) <= 0) {
-            logmsg("handshake timed out waiting for hello");
-            goto out;
-        }
-        if (conn_fill(c) < 0) {
-            logmsg("peer closed during handshake (wrong key?)");
-            goto out;
-        }
+        r = conn_hs_step(c);
+        if (r == 1) return 0;
+        if (r < 0) break;
     }
-    rc = 0;
-out:
-    crypto_wipe(secret, sizeof secret);
-    crypto_wipe(shared, sizeof shared);
-    if (rc < 0) {
-        c->fd = -1; // caller owns and closes fd
-        conn_close(c);
-    }
-    return rc;
+    conn_close(c);
+    return -1;
 }
 
 int conn_send(conn_t *c, uint8_t type, const void *body, size_t len)
@@ -429,6 +449,13 @@ int conn_send(conn_t *c, uint8_t type, const void *body, size_t len)
 int conn_fill(conn_t *c)
 {
     size_t cap = FRAME_HDR + MSG_MAX;
+    // Move what conn_next left unconsumed (at most one partial frame, usually)
+    // to the front. Once per fill rather than once per message.
+    if (c->in_off > 0) {
+        memmove(c->in, c->in + c->in_off, c->in_len - c->in_off);
+        c->in_len -= c->in_off;
+        c->in_off = 0;
+    }
     for (;;) {
         if (c->in_len == cap) return 0; // full; caller must drain with conn_next
         ssize_t r = recv(c->fd, c->in + c->in_len, cap - c->in_len, 0);
@@ -446,11 +473,12 @@ int conn_fill(conn_t *c)
 
 int conn_next(conn_t *c, uint8_t *type, const uint8_t **body, size_t *len)
 {
-    if (c->in_len < FRAME_HDR) return 0;
-    uint8_t *f = c->in;
+    size_t avail = c->in_len - c->in_off;
+    if (avail < FRAME_HDR) return 0;
+    uint8_t *f = c->in + c->in_off;
     uint32_t L = (uint32_t)f[0] << 24 | (uint32_t)f[1] << 16 | (uint32_t)f[2] << 8 | f[3];
     if (L < 1 || L > MSG_MAX) return -1;
-    if (c->in_len < FRAME_HDR + L) return 0;
+    if (avail < FRAME_HDR + L) return 0;
 
     uint8_t nonce[24];
     make_nonce(nonce, c->rx_ctr);
@@ -458,9 +486,8 @@ int conn_next(conn_t *c, uint8_t *type, const uint8_t **body, size_t *len)
         return -1;
     c->rx_ctr++;
 
-    size_t used = FRAME_HDR + L;
-    memmove(c->in, c->in + used, c->in_len - used);
-    c->in_len -= used;
+    c->in_off += FRAME_HDR + L;
+    if (c->in_off == c->in_len) c->in_off = c->in_len = 0;
 
     *type = c->plain[0];
     *body = c->plain + 1;
@@ -475,7 +502,9 @@ void conn_close(conn_t *c)
     crypto_wipe(c->tx_key, 32);
     crypto_wipe(c->rx_key, 32);
     crypto_wipe(c->plain, sizeof c->plain); // may hold clipboard text
-    c->in_len = 0;
+    crypto_wipe(c->hs_secret, sizeof c->hs_secret);
+    c->hs = HS_DONE;
+    c->in_off = c->in_len = 0;
 }
 
 int conn_keepalive(conn_t *c)

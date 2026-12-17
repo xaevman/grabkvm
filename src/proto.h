@@ -47,12 +47,18 @@ void wire_event_put(uint8_t *dst, const wire_event *ev);
 void wire_event_get(wire_event *ev, const uint8_t *src);
 
 // One connection, buffers included (~3 MB, so keep it static, not on the stack).
-// Each side has exactly one, so nothing is allocated per connection.
+// The client has one; the server has two (the second for a connection still
+// proving it holds the key), so nothing is allocated per connection.
 typedef struct {
     int      fd;
+    int      hs;                   // handshake phase (HS_*), HS_DONE once authenticated
+    int      is_server;
+    const uint8_t *psk;
+    uint8_t  hs_secret[32], hs_pub[32];
+    double   hs_deadline;
     uint8_t  tx_key[32], rx_key[32];
     uint64_t tx_ctr, rx_ctr;
-    size_t   in_len;
+    size_t   in_off, in_len;       // unconsumed bytes are in[in_off .. in_len)
     double   last_rx, last_tx;
     uint8_t  in[FRAME_HDR + MSG_MAX];  // raw bytes received but not yet consumed
     uint8_t  plain[MSG_MAX];           // last decrypted message
@@ -74,8 +80,16 @@ void logmsg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int  tcp_listen(const char *bind_addr, const char *port);
 int  tcp_connect(const char *host, const char *port, double timeout);
 
-// Run the key exchange and HELLO on a connected socket. Leaves the socket
-// non-blocking. Returns 0 on success; on failure closes nothing (caller owns fd).
+enum { HS_DONE = 0, HS_KEY, HS_HELLO };
+
+// Non-blocking handshake. conn_hs_begin takes ownership of fd (closing it on
+// failure) and sends our key. Then call conn_hs_step whenever fd is readable:
+// it returns 1 once the peer has proven it holds the PSK, 0 while more bytes are
+// needed, -1 on failure (call conn_close). Give up after c->hs_deadline.
+int  conn_hs_begin(conn_t *c, int fd, const uint8_t psk[32], int is_server);
+int  conn_hs_step(conn_t *c);
+// Blocking wrapper around the two above, for the clients. Takes ownership of
+// fd; returns 0 on success, -1 (with fd closed) on failure.
 int  conn_handshake(conn_t *c, int fd, const uint8_t psk[32], int is_server);
 int  conn_send(conn_t *c, uint8_t type, const void *body, size_t len);
 // Read whatever is available. Returns -1 when the peer closed or errored.

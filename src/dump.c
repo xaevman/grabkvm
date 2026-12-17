@@ -32,14 +32,16 @@ int main(int argc, char **argv)
     int fd = tcp_connect(argv[optind], port, 5.0);
     if (fd < 0) { logmsg("connect: %s", strerror(errno)); return 1; }
     static conn_t c;
-    if (conn_handshake(&c, fd, psk, 0) < 0) { close(fd); return 1; }
+    if (conn_handshake(&c, fd, psk, 0) < 0) return 1;
     logmsg("connected");
 
+    // Unbuffered, so each fgets takes one line and poll still sees the rest.
+    setvbuf(stdin, NULL, _IONBF, 0);
     char line[4096];
     for (;;) {
         struct pollfd p[2] = { { .fd = c.fd, .events = POLLIN }, { .fd = 0, .events = POLLIN } };
         poll(p, 2, 1000);
-        if (p[1].revents & POLLIN) {
+        if (p[1].revents & (POLLIN | POLLHUP)) { // POLLHUP alone at end of input
             if (!fgets(line, sizeof line, stdin)) break;
             line[strcspn(line, "\n")] = 0;
             if (strncmp(line, "clip ", 5) == 0) conn_send(&c, MSG_CLIPBOARD, line + 5, strlen(line + 5));
@@ -60,7 +62,16 @@ int main(int argc, char **argv)
                     }
                 } else if (type == MSG_ENTER) printf("ENTER\n");
                 else if (type == MSG_LEAVE) printf("LEAVE\n");
-                else if (type == MSG_CLIPBOARD) printf("CLIPBOARD %.*s\n", (int)len, (const char *)body);
+                else if (type == MSG_CLIPBOARD) {
+                    // Show control characters as '?' so the text can't drive the terminal.
+                    fputs("CLIPBOARD ", stdout);
+                    for (size_t i = 0; i < len; i++) {
+                        int ch = body[i];
+                        if ((ch < 0x20 && ch != '\n' && ch != '\t') || ch == 0x7f) ch = '?';
+                        putchar(ch);
+                    }
+                    putchar('\n');
+                }
                 fflush(stdout);
             }
             if (r < 0) { logmsg("bad frame from server"); return 1; }

@@ -1,14 +1,38 @@
 # grabkvm
 
 Share this Linux machine's keyboard and mouse with a Mac, and sync the clipboard both
-ways. Small C, no portals, works on COSMIC (or any Wayland compositor).
+ways. Small C, no portals, built for COSMIC ([other platforms](#supported-platforms)).
 
 - **Server** (Linux): reads keyboard/mouse straight from `/dev/input` (evdev). While the
   Mac has control, `EVIOCGRAB` hides the devices from the compositor. Clipboard via
   `wl-paste --watch` / `wl-copy`.
 - **Client** (macOS): replays events with `CGEventPost`, syncs `NSPasteboard`.
 - **Transport**: TCP, ephemeral X25519 + pre-shared key, XChaCha20-Poly1305
-  (Monocypher). Every frame is authenticated before it is parsed.
+  (Monocypher). Every frame is authenticated before it is parsed. See [Security](#security).
+
+## Supported platforms
+
+The server shares its keyboard and mouse; the client receives them. Only one pairing works today:
+
+| Server ↓ / Client → | macOS | Linux | Windows |
+|---|---|---|---|
+| **Linux** | ✅ Supported | ❌ No client | ❌ No client |
+| **macOS** | ❌ No server | ❌ No server | ❌ No server |
+| **Windows** | ❌ No server | ❌ No server | ❌ No server |
+
+Details for the supported pairing:
+
+| Feature | Linux server | macOS client |
+|---|---|---|
+| Keyboard and mouse | ✅ Any desktop: reads evdev below the compositor | ✅ Needs Accessibility permission |
+| Clipboard (text) | ✅ Wayland compositors with the data-control protocol (COSMIC, KDE, wlroots-based); ❌ GNOME and X11 | ✅ |
+| Matching mouse speed | ✅ COSMIC with flat acceleration; elsewhere set it by hand with `-m` | ✅ |
+| Skip password-manager entries (`-S`) | ✅ Entries marked `x-kde-passwordManagerHint` | ✅ Entries marked `org.nspasteboard.ConcealedType` |
+| Run at login (`install`) | ✅ systemd user service | ✅ LaunchAgent |
+| CPU | x86_64, aarch64 | Apple silicon, Intel |
+
+The wire protocol doesn't depend on the OS (it carries Linux evdev codes), so new clients
+or servers need only their own input and clipboard code; nothing else changes.
 
 ## Switching
 
@@ -66,13 +90,36 @@ your terminal: System Settings > Privacy & Security > Accessibility, add the pat
 install step prints. A Nix upgrade replaces the binary, so remove and re-add it then.
 
 Client options: `-m 1.5` mouse speed multiplier, `-w 60` scroll pixels per notch, `-s`
-swap Ctrl/Cmd, `-v` verbose.
+swap Ctrl/Cmd, `-S` don't send password-manager entries (see [Security](#security)), `-v` verbose.
 
 Mouse speed follows the server automatically. With COSMIC's pointer acceleration set to
 flat, the server sends the fraction of its widest screen that one mouse count moves the cursor,
 and the client moves the same fraction of the Mac display the cursor is on, so crossing
 either screen takes the same hand movement. `-m` scales on top of that. With acceleration
 on, or without COSMIC, `-m` alone sets the speed in points per count.
+
+## Security
+
+What the key protects: only a machine holding the pre-shared key can complete the
+handshake, and everything after it is encrypted and authenticated. A connection without the
+key is turned away without disturbing the connected Mac, and someone watching the network
+sees neither keystrokes nor clipboard text.
+
+What it doesn't change: **the Mac fully trusts the Linux machine.** The client has
+Accessibility permission and types whatever the server sends, so anyone with the key file,
+or control of the Linux account the server runs as, can operate the Mac as you. Guard the
+key like an SSH key, and don't put it on machines you trust less than the Mac.
+
+Clipboard: by default every text copy syncs both ways, including passwords copied from a
+password manager. To keep those on the machine where you copied them, pass `-S` to that
+side (`grabkvm-server install -S ...`, `grabkvm-client install -S ...`). It skips entries
+the password manager marked as secret: `x-kde-passwordManagerHint` on Linux (KeePassXC
+and others), `org.nspasteboard.ConcealedType` on macOS (1Password and others).
+Copies from managers that don't mark them still sync.
+
+Network: the server listens on every interface unless you pass `-b ADDR`. Strangers
+can't connect without the key, but on networks you don't control, binding to your LAN
+address or firewalling port 24842 keeps them from reaching it at all.
 
 ## Development
 
@@ -96,8 +143,9 @@ Checks (all tools come from the dev shell):
 | `make asan` | Rebuild with AddressSanitizer + UBSan for runtime checks |
 | `valgrind ./build/grabkvm-server ...` | Linux: heap use and leaks. Total allocations should stay the same however long it runs |
 
-Memory: each side keeps exactly one connection with fixed buffers (about 3 MB, mostly for
-the 1 MB clipboard limit), and the program itself never calls `malloc`. The input path
+Memory: connections use fixed buffers of about 3 MB each, mostly for the 1 MB clipboard
+limit. The client has one; the server has two, the second for a new connection that is
+still proving it holds the key. The program itself never calls `malloc`. The input path
 allocates nothing on Linux. On macOS each injected event is a CoreGraphics object
 and the clipboard goes through AppKit, so those allocations happen inside the OS.
 

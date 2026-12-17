@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <poll.h>
 #include <linux/input.h>
 #include <signal.h>
 #include <stdio.h>
@@ -20,6 +21,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/inotify.h>
+#include <sys/mman.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -33,7 +35,7 @@
 #define FRAME_EVENTS 128
 
 // epoll tags; devices use TAG_DEV + slot
-enum { TAG_LISTEN = 1, TAG_CLIENT, TAG_INOTIFY, TAG_CLIP, TAG_DEV = 100 };
+enum { TAG_LISTEN = 1, TAG_CLIENT, TAG_PENDING, TAG_INOTIFY, TAG_CLIP, TAG_DEV = 100 };
 
 enum { KIND_NONE = 0, KIND_KEYBOARD = 1, KIND_MOUSE = 2 };
 
@@ -53,13 +55,16 @@ static enum { LOCAL, PENDING, REMOTE } state = LOCAL;
 static device devs[MAX_DEVS];
 static int epfd;
 static int listen_fd = -1;
-static conn_t client = { .fd = -1 };
+static conn_t conns[2] = { { .fd = -1 }, { .fd = -1 } };
+static conn_t *client = &conns[0]; // the authenticated client
+static conn_t *pend = &conns[1];   // a new connection still in its handshake
 static int client_ok;
 static const uint8_t *g_psk;
 
 static const char *excludes[MAX_EXCLUDES];
 static int nexcludes;
 static int verbose;
+static int opt_skip_secret; // don't send clipboard entries marked as passwords
 
 // Helper programs; the Nix package build bakes in absolute store paths.
 #ifndef WL_PASTE
@@ -212,9 +217,16 @@ static void add_device(const char *node)
     if (state == REMOTE) grab(dv, 1);
 }
 
+static void release_missing(device *dv, const uint8_t *was);
+
 static void remove_device(device *dv)
 {
     logmsg("removed %s (%s)", dv->node, dv->name);
+    // Keys it had down will never send their release; do it for them.
+    uint8_t was[sizeof dv->down];
+    memcpy(was, dv->down, sizeof was);
+    memset(dv->down, 0, sizeof dv->down);
+    release_missing(dv, was);
     epoll_ctl(epfd, EPOLL_CTL_DEL, dv->fd, NULL);
     close(dv->fd);
     dv->fd = -1;
@@ -275,7 +287,7 @@ static void go_local(const char *why)
     if (state == REMOTE) {
         for (int i = 0; i < MAX_DEVS; i++)
             if (devs[i].fd >= 0) grab(&devs[i], 0);
-        if (client_ok) conn_send(&client, MSG_LEAVE, NULL, 0);
+        if (client_ok) conn_send(client, MSG_LEAVE, NULL, 0);
     }
     if (state != LOCAL) logmsg("input -> local (%s)", why);
     state = LOCAL;
@@ -289,6 +301,46 @@ static void go_local(const char *why)
 // the libinput speed from its config and screen sizes from cosmic-randr.
 // Returns 0 when unknown (not COSMIC, or acceleration is on, so there is no
 // single factor).
+// Run argv with its stdout captured into buf (NUL-terminated, truncated to fit),
+// killing it after timeout seconds. Returns the length, or -1 if it couldn't run
+// or timed out.
+static long run_capture(char *const argv[], char *buf, size_t cap, double timeout)
+{
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) < 0) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
+        dup2(devnull, 0);
+        dup2(p[1], 1);
+        dup2(devnull, 2);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(p[1]);
+    if (pid < 0) { close(p[0]); return -1; }
+
+    long n = 0;
+    double deadline = now_sec() + timeout;
+    for (;;) {
+        double left = deadline - now_sec();
+        struct pollfd pf = { .fd = p[0], .events = POLLIN };
+        int r = left > 0 ? poll(&pf, 1, (int)(left * 1000) + 1) : 0;
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { n = -1; break; } // timed out
+        ssize_t got = read(p[0], buf + n, cap - 1 - (size_t)n);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) break;
+        n += got;
+        if ((size_t)n == cap - 1) break;
+    }
+    close(p[0]);
+    kill(pid, SIGKILL); // harmless if it already exited: it stays a zombie until reaped
+    waitpid(pid, NULL, 0);
+    if (n >= 0) buf[n] = 0;
+    return n;
+}
+
 static double pointer_fraction(void)
 {
     const char *xdg = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
@@ -314,12 +366,14 @@ static double pointer_fraction(void)
     double factor = 1 + speed;
     if (factor < 0.005) factor = 0.005;
 
-    f = popen("cosmic-randr list --kdl 2>/dev/null", "r");
-    if (!f) return 0;
+    static char out[16384];
+    char *argv[] = { "cosmic-randr", "list", "--kdl", NULL };
+    if (run_capture(argv, out, sizeof out, 1.0) < 0) return 0;
     double widest = 0, scale = 1;
     int enabled = 0, rotated = 0, w = 0, h = 0;
-    while (fgets(line, sizeof line, f)) {
-        char *s = line;
+    char *save = NULL;
+    for (char *ln = strtok_r(out, "\n", &save); ln; ln = strtok_r(NULL, "\n", &save)) {
+        char *s = ln;
         while (*s == ' ') s++;
         if (strncmp(s, "output ", 7) == 0) {
             enabled = strstr(s, "enabled=#true") != NULL;
@@ -330,38 +384,46 @@ static double pointer_fraction(void)
             rotated = strstr(s, "90") || strstr(s, "270");
         } else if (strncmp(s, "mode ", 5) == 0 && strstr(s, "current=#true")) {
             sscanf(s + 5, "%d %d", &w, &h);
-        } else if (line[0] == '}' && enabled && w > 0 && scale > 0) {
+        } else if (ln[0] == '}' && enabled && w > 0 && scale > 0) {
             double lw = (rotated ? h : w) / scale;
             if (lw > widest) widest = lw;
         }
     }
-    pclose(f);
     return widest > 0 ? factor / widest : 0;
 }
 
+static void drop_client(const char *why);
+
 static void go_remote(void)
 {
+    // Measure first: once the devices are grabbed, nothing may block for long,
+    // or the hotkey to switch back goes unread. Re-read on each switch so
+    // changes to the speed or displays apply.
+    double f = pointer_fraction() * 1e9 + 0.5;
+    uint32_t frac = f < 4e9 ? (uint32_t)f : 0;
+
     for (int i = 0; i < MAX_DEVS; i++) {
         if (devs[i].fd < 0) continue;
         grab(&devs[i], 1);
         devs[i].nframe = 0;
     }
     state = REMOTE;
-    // Re-read each time so changes to the speed or displays apply on the next switch.
-    uint32_t frac = (uint32_t)(pointer_fraction() * 1e9 + 0.5);
     uint8_t body[4] = { frac, frac >> 8, frac >> 16, frac >> 24 };
-    conn_send(&client, MSG_ENTER, body, sizeof body);
+    if (conn_send(client, MSG_ENTER, body, sizeof body) < 0) {
+        drop_client("send failed"); // also takes input back
+        return;
+    }
     if (frac) logmsg("input -> client (pointer: %.1f%% of screen width per 100 counts)", frac / 1e5);
     else logmsg("input -> client");
 }
 
 static void drop_client(const char *why)
 {
-    if (client.fd < 0) return;
+    if (client->fd < 0) return;
     logmsg("client disconnected (%s)", why);
     go_local("client gone");
-    epoll_ctl(epfd, EPOLL_CTL_DEL, client.fd, NULL);
-    conn_close(&client);
+    epoll_ctl(epfd, EPOLL_CTL_DEL, client->fd, NULL);
+    conn_close(client);
     client_ok = 0;
 }
 
@@ -375,10 +437,39 @@ static void flush_frame(device *dv)
         for (int i = 0; i < dv->nframe; i++) wire_event_put(buf + i * WIRE_EVENT_SIZE, &dv->frame[i]);
         // nframe > 0 here, so the loop above filled buf.
         // cppcheck-suppress uninitvar
-        if (conn_send(&client, MSG_INPUT, buf, (size_t)dv->nframe * WIRE_EVENT_SIZE) < 0)
+        if (conn_send(client, MSG_INPUT, buf, (size_t)dv->nframe * WIRE_EVENT_SIZE) < 0)
             drop_client("send failed");
     }
     dv->nframe = 0;
+}
+
+// Queue one event for the client; a SYN_REPORT sends the frame.
+static void emit(device *dv, uint16_t type, uint16_t code, int32_t value)
+{
+    if (type != EV_SYN && dv->nframe == FRAME_EVENTS - 1) {
+        // Oversized frame: end it here and carry on in a new one.
+        dv->frame[dv->nframe++] = (wire_event){ EV_SYN, SYN_REPORT, 0 };
+        flush_frame(dv);
+        if (state != REMOTE) return; // sending failed
+    }
+    dv->frame[dv->nframe++] = (wire_event){ type, code, value };
+    if (type == EV_SYN) flush_frame(dv);
+}
+
+// Send releases for keys that were down in `was` but aren't now: after the
+// kernel dropped events, or when a device goes away. Otherwise they stay held
+// on the client.
+static void release_missing(device *dv, const uint8_t *was)
+{
+    int any = 0;
+    for (int code = 0; code < KEY_CNT && state == REMOTE; code++) {
+        uint8_t bit = (uint8_t)(1 << (code % 8));
+        if ((was[code / 8] & bit) && !(dv->down[code / 8] & bit)) {
+            emit(dv, EV_KEY, (uint16_t)code, 0);
+            any = 1;
+        }
+    }
+    if (any && state == REMOTE) emit(dv, EV_SYN, SYN_REPORT, 0);
 }
 
 static void handle_event(device *dv, const struct input_event *ie)
@@ -391,8 +482,11 @@ static void handle_event(device *dv, const struct input_event *ie)
     if (dv->dropped) {
         if (ie->type == EV_SYN && ie->code == SYN_REPORT) {
             dv->dropped = 0;
+            uint8_t was[sizeof dv->down];
+            memcpy(was, dv->down, sizeof was);
             memset(dv->down, 0, sizeof dv->down);
             ioctl(dv->fd, EVIOCGKEY(sizeof dv->down), dv->down);
+            if (state == REMOTE) release_missing(dv, was);
         }
         return;
     }
@@ -421,14 +515,7 @@ static void handle_event(device *dv, const struct input_event *ie)
 
     int keep = ie->type == EV_KEY || ie->type == EV_REL || (ie->type == EV_SYN && ie->code == SYN_REPORT);
     if (!keep) return;
-    if (dv->nframe < FRAME_EVENTS) {
-        dv->frame[dv->nframe++] = (wire_event){ ie->type, ie->code, ie->value };
-    }
-    if (ie->type == EV_SYN || dv->nframe == FRAME_EVENTS) {
-        if (ie->type != EV_SYN) // oversized frame: terminate it ourselves
-            dv->frame[dv->nframe - 1] = (wire_event){ EV_SYN, SYN_REPORT, 0 };
-        flush_frame(dv);
-    }
+    emit(dv, ie->type, ie->code, ie->value);
 }
 
 static void handle_device(int slot)
@@ -485,9 +572,15 @@ static void clip_start(void)
             int devnull = open("/dev/null", O_WRONLY);
             dup2(devnull, 2);
         }
-        // One base64 line per clipboard change.
+        // One base64 line per clipboard change. With -S, entries a password
+        // manager marked as secret (wl-paste reports CLIPBOARD_STATE=sensitive)
+        // become a "*" line instead; their text is read and thrown away.
+        const char *script = opt_skip_secret
+            ? "if [ \"$CLIPBOARD_STATE\" = sensitive ]; then " BASE64 " >/dev/null; echo '*'; "
+              "else " BASE64 " -w0; echo; fi"
+            : BASE64 " -w0; echo";
         execlp(WL_PASTE, "wl-paste", "--no-newline", "--type", "text", "--watch",
-               "/bin/sh", "-c", BASE64 " -w0; echo", (char *)NULL);
+               "/bin/sh", "-c", script, (char *)NULL);
         fprintf(stderr, "exec %s: %s\n", WL_PASTE, strerror(errno));
         _exit(127);
     }
@@ -519,7 +612,7 @@ static void clip_local_changed(const uint8_t *text, size_t len)
     if (!client_ok || len == 0) return;
     if (len > CLIP_MAX) { logmsg("clipboard too large to sync (%zu bytes)", len); return; }
     if (verbose) logmsg("clipboard -> client (%zu bytes)", len);
-    if (conn_send(&client, MSG_CLIPBOARD, text, len) < 0) drop_client("send failed");
+    if (conn_send(client, MSG_CLIPBOARD, text, len) < 0) drop_client("send failed");
 }
 
 static void handle_clip(void)
@@ -547,6 +640,7 @@ static void handle_clip(void)
             epoll_ctl(epfd, EPOLL_CTL_DEL, clip_fd, NULL);
             close(clip_fd);
             clip_fd = -1;
+            kill(clip_pid, SIGKILL); // make sure the wait below can't hang
             waitpid(clip_pid, NULL, 0);
             clip_retry_at = now_sec() + (clip_failing ? CLIP_RETRY : 0.5);
             crypto_wipe(line, len);
@@ -562,7 +656,9 @@ static void handle_clip(void)
                 continue;
             }
             if (overflow) logmsg("clipboard too large to sync");
-            else clip_local_changed((uint8_t *)line, b64_decode(line, len, (uint8_t *)line));
+            else if (len == 1 && line[0] == '*') {
+                if (verbose) logmsg("clipboard: not sending an entry marked as a password (-S)");
+            } else clip_local_changed((uint8_t *)line, b64_decode(line, len, (uint8_t *)line));
             crypto_wipe(line, len);
             len = 0;
             overflow = 0;
@@ -578,58 +674,87 @@ static void clip_set(const uint8_t *text, size_t len)
         if (clip_pending[i].at < clip_pending[slot].at) slot = i;
     crypto_blake2b(clip_pending[slot].hash, 32, text, len);
     clip_pending[slot].at = now_sec();
-    int p[2];
-    if (pipe2(p, O_CLOEXEC) < 0) return;
+
+    // wl-copy reads the text from a memfd rather than a pipe, so writing it
+    // can't block on wl-copy, and it runs detached (double fork) so we never
+    // wait for it either: a stuck compositor must not stall the event loop
+    // while the devices are grabbed.
+    int fd = memfd_create("grabkvm-clip", MFD_CLOEXEC);
+    if (fd < 0) { logmsg("memfd_create: %s", strerror(errno)); return; }
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, text + off, len - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { logmsg("clipboard: write failed: %s", strerror(errno)); close(fd); return; }
+        off += (size_t)w;
+    }
+    lseek(fd, 0, SEEK_SET);
     pid_t pid = fork();
     if (pid == 0) {
+        if (fork() != 0) _exit(0); // the grandchild runs wl-copy, orphaned
         // wl-copy leaves a daemon running to serve the selection; don't let it
         // hold on to our stdout/stderr.
-        int devnull = open("/dev/null", O_WRONLY);
-        dup2(p[0], 0);
+        int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
+        dup2(fd, 0);
         dup2(devnull, 1);
         dup2(devnull, 2);
         execlp(WL_COPY, "wl-copy", "--type", "text/plain;charset=utf-8", (char *)NULL);
         _exit(127);
     }
-    close(p[0]);
-    if (pid > 0) {
-        size_t off = 0;
-        while (off < len) {
-            ssize_t w = write(p[1], text + off, len - off);
-            if (w <= 0 && errno != EINTR) break;
-            if (w > 0) off += (size_t)w;
-        }
-    }
-    close(p[1]);
-    // wl-copy forks a background owner for the selection and exits right away.
-    if (pid > 0) waitpid(pid, NULL, 0);
+    close(fd);
+    if (pid > 0) waitpid(pid, NULL, 0); // the middle child exits at once
 }
 
 // ---------------------------------------------------------------- network
 
+static void drop_pending(void)
+{
+    epoll_ctl(epfd, EPOLL_CTL_DEL, pend->fd, NULL);
+    conn_close(pend);
+}
+
+// A new connection is handshaked on its own, without blocking the event loop.
+// Only once it proves it holds the key does it replace the current client, so
+// anyone who can reach the port but lacks the key can't knock the client off.
 static void handle_listen(void)
 {
     int fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
     if (fd < 0) return;
-    if (client.fd >= 0) drop_client("replaced by new connection");
-    if (conn_handshake(&client, fd, g_psk, 1) < 0) {
-        close(fd);
-        return;
-    }
+    // A real client finishes in one round trip, so a newer attempt replaces
+    // an older one still pending.
+    if (pend->fd >= 0) drop_pending();
+    if (conn_hs_begin(pend, fd, g_psk, 1) < 0) return;
+    struct epoll_event ev = { .events = EPOLLIN, .data.u32 = TAG_PENDING };
+    epoll_ctl(epfd, EPOLL_CTL_ADD, pend->fd, &ev);
+}
+
+static void handle_client(void);
+
+static void handle_pending(void)
+{
+    int r = conn_hs_step(pend);
+    if (r == 0) return;
+    if (r < 0) { drop_pending(); return; }
+
+    if (client->fd >= 0) drop_client("replaced by new connection");
+    conn_t *t = client;
+    client = pend;
+    pend = t;
     client_ok = 1;
     struct epoll_event ev = { .events = EPOLLIN, .data.u32 = TAG_CLIENT };
-    epoll_ctl(epfd, EPOLL_CTL_ADD, client.fd, &ev);
+    epoll_ctl(epfd, EPOLL_CTL_MOD, client->fd, &ev);
     logmsg("client connected; press Ctrl+Alt+Right to switch to it");
+    handle_client(); // anything that arrived right behind the HELLO
 }
 
 static void handle_client(void)
 {
-    if (conn_fill(&client) < 0) { drop_client("closed"); return; }
+    if (conn_fill(client) < 0) { drop_client("closed"); return; }
     uint8_t type;
     const uint8_t *body;
     size_t len;
     int r;
-    while ((r = conn_next(&client, &type, &body, &len)) == 1) {
+    while ((r = conn_next(client, &type, &body, &len)) == 1) {
         switch (type) {
         case MSG_CLIPBOARD:
             if (verbose) logmsg("clipboard <- client (%zu bytes)", len);
@@ -637,7 +762,7 @@ static void handle_client(void)
             break;
         default: break; // PING and anything newer
         }
-        if (client.fd < 0) return;
+        if (client->fd < 0) return;
     }
     if (r < 0) drop_client("bad frame");
 }
@@ -657,6 +782,7 @@ static void usage(void)
             "  -K FILE    pre-shared key file (default %s)\n"
             "  -g         generate a new key file and exit\n"
             "  -x NAME    ignore input devices whose name contains NAME (repeatable)\n"
+            "  -S         don't send clipboard entries a password manager marked as secret\n"
             "  -l         list input devices and exit\n"
             "  -v         verbose\n",
             GRABKVM_DEFAULT_PORT, psk_default_path());
@@ -676,7 +802,7 @@ int main(int argc, char **argv)
         argv++;
     }
     int opt;
-    while ((opt = getopt(argc, argv, "p:b:K:gx:lvh")) != -1) {
+    while ((opt = getopt(argc, argv, "p:b:K:gx:lSvh")) != -1) {
         switch (opt) {
         case 'p': port = optarg; break;
         case 'b': bind_addr = optarg; break;
@@ -686,6 +812,7 @@ int main(int argc, char **argv)
             if (nexcludes < MAX_EXCLUDES) excludes[nexcludes++] = optarg;
             break;
         case 'l': list = 1; break;
+        case 'S': opt_skip_secret = 1; break;
         case 'v': verbose = 1; break;
         default: usage(); return 2;
         }
@@ -709,6 +836,7 @@ int main(int argc, char **argv)
     epfd = epoll_create1(EPOLL_CLOEXEC);
     listen_fd = tcp_listen(bind_addr, port);
     if (listen_fd < 0) return 1;
+    fcntl(listen_fd, F_SETFL, fcntl(listen_fd, F_GETFL) | O_NONBLOCK); // accept must not block
     struct epoll_event ev = { .events = EPOLLIN, .data.u32 = TAG_LISTEN };
     epoll_ctl(epfd, EPOLL_CTL_ADD, listen_fd, &ev);
 
@@ -734,14 +862,19 @@ int main(int argc, char **argv)
         for (int i = 0; i < n; i++) {
             uint32_t tag = evs[i].data.u32;
             if (tag == TAG_LISTEN) handle_listen();
-            else if (tag == TAG_CLIENT) { if (client.fd >= 0) handle_client(); }
+            else if (tag == TAG_CLIENT) { if (client->fd >= 0) handle_client(); }
+            else if (tag == TAG_PENDING) { if (pend->fd >= 0) handle_pending(); }
             else if (tag == TAG_INOTIFY) handle_inotify(ino);
             else if (tag == TAG_CLIP) { if (clip_fd >= 0) handle_clip(); }
             else if (tag >= TAG_DEV && tag < TAG_DEV + MAX_DEVS) {
                 if (devs[tag - TAG_DEV].fd >= 0) handle_device((int)(tag - TAG_DEV));
             }
         }
-        if (client_ok && conn_keepalive(&client) < 0) drop_client("timeout");
+        if (client_ok && conn_keepalive(client) < 0) drop_client("timeout");
+        if (pend->fd >= 0 && now_sec() > pend->hs_deadline) {
+            logmsg("handshake timed out");
+            drop_pending();
+        }
         if (clip_fd < 0 && now_sec() >= clip_retry_at) clip_start();
     }
 }

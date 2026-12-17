@@ -11,11 +11,15 @@ long clip_change_count(void)
 }
 
 // Copies the clipboard's text as UTF-8 into buf. Returns its length,
-// -1 if the clipboard holds no text, or -2 if it doesn't fit.
-long clip_get_text(char *buf, size_t cap)
+// -1 if the clipboard holds no text, -2 if it doesn't fit, or -3 if
+// skip_concealed is set and a password manager marked the entry as secret
+// (http://nspasteboard.org: org.nspasteboard.ConcealedType).
+long clip_get_text(char *buf, size_t cap, int skip_concealed)
 {
     @autoreleasepool {
-        NSString *s = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (skip_concealed && [[pb types] containsObject:@"org.nspasteboard.ConcealedType"]) return -3;
+        NSString *s = [pb stringForType:NSPasteboardTypeString];
         if (!s) return -1;
         NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
         if (!d) return -1;

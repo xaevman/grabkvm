@@ -18,13 +18,14 @@
 
 // clipboard_macos.m
 long   clip_change_count(void);
-long   clip_get_text(char *buf, size_t cap);
+long   clip_get_text(char *buf, size_t cap, int skip_concealed);
 void   clip_set_text(const char *text, size_t len);
 double double_click_interval(void);
 
 static double opt_speed = 1.0;
 static double opt_scroll_px = 40.0; // pixels per wheel notch
 static int    opt_swap;             // swap Ctrl and Cmd
+static int    opt_skip_secret;      // don't send clipboard entries marked as passwords
 static int    verbose;
 
 static conn_t conn = { .fd = -1 };
@@ -367,8 +368,9 @@ static void clip_poll(void)
     if (cc == clip_cc) return;
     clip_cc = cc;
     static char text[CLIP_MAX];
-    long n = clip_get_text(text, sizeof text);
+    long n = clip_get_text(text, sizeof text, opt_skip_secret);
     if (n == -2) logmsg("clipboard too large to sync");
+    if (n == -3 && verbose) logmsg("clipboard: not sending an entry marked as a password (-S)");
     if (n <= 0) return;
     size_t len = (size_t)n;
     uint8_t h[32];
@@ -449,6 +451,7 @@ static void usage(void)
             "  -m SPEED   mouse speed multiplier, on top of the server's speed (default 1.0)\n"
             "  -w PIXELS  scroll distance per wheel notch (default 40)\n"
             "  -s         swap Ctrl and Cmd\n"
+            "  -S         don't send clipboard entries a password manager marked as secret\n"
             "  -v         verbose\n",
             GRABKVM_DEFAULT_PORT, psk_default_path());
 }
@@ -467,13 +470,14 @@ int main(int argc, char **argv)
         argv++;
     }
     int opt;
-    while ((opt = getopt(argc, argv, "p:K:m:w:svh")) != -1) {
+    while ((opt = getopt(argc, argv, "p:K:m:w:sSvh")) != -1) {
         switch (opt) {
         case 'p': port = optarg; break;
         case 'K': keyfile = optarg; break;
         case 'm': opt_speed = atof(optarg); break;
         case 'w': opt_scroll_px = atof(optarg); break;
         case 's': opt_swap = 1; break;
+        case 'S': opt_skip_secret = 1; break;
         case 'v': verbose = 1; break;
         default: usage(); return 2;
         }
@@ -513,8 +517,6 @@ int main(int argc, char **argv)
                 release_all();
                 active = 0;
                 conn_close(&conn);
-            } else {
-                close(fd);
             }
         } else if (verbose) {
             logmsg("connect %s:%s: %s", host, port, strerror(errno));
