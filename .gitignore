@@ -1,2 +1,10 @@
 build/
 .direnv/
+
+# Terraform (infra/). State is local and never committed. terraform.tfvars and
+# .terraform.lock.hcl are tracked: no secrets (GITHUB_TOKEN comes from the
+# environment).
+infra/.terraform/
+*.tfstate
+*.tfstate.*
+tfplan

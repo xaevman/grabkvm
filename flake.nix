@@ -56,6 +56,28 @@
             pkgs.valgrind     # make check-heap
           ];
         };
+
+        # infra/ (the GitHub repo itself, managed with Terraform). Its own shell so
+        # the build shell above never pulls in Terraform.
+        infra =
+          let
+            # HashiCorp relicensed Terraform to BUSL in 1.6, so nixpkgs marks it
+            # unfree. Allowed for this shell only rather than globally.
+            tfPkgs = import nixpkgs {
+              inherit (pkgs.stdenv.hostPlatform) system;
+              config.allowUnfreePredicate = pkg: builtins.elem (nixpkgs.lib.getName pkg) [ "terraform" ];
+            };
+          in
+          tfPkgs.mkShellNoCC {
+            packages = [ tfPkgs.terraform tfPkgs.gh tfPkgs.git tfPkgs.jq ];
+            # The github provider reads GITHUB_TOKEN from the environment, never
+            # from a Terraform variable, so no token can land in tfvars or a plan.
+            shellHook = ''
+              if [ -z "''${GITHUB_TOKEN:-}" ] && gh auth status >/dev/null 2>&1; then
+                export GITHUB_TOKEN="$(gh auth token)"
+              fi
+            '';
+          };
       });
     };
 }

@@ -147,6 +147,10 @@ still proving it holds the key. The program itself never calls `malloc`. The inp
 allocates nothing on Linux. On macOS each injected event is a CoreGraphics object
 and the clipboard goes through AppKit, so those allocations happen inside the OS.
 
+Repository settings (visibility, features) are managed with Terraform in `infra/`:
+`cd infra` (loads Terraform and gh; `direnv allow` once), then `terraform plan` / `apply`.
+State is local and gitignored; `infra/main.tf` says how to recover if it's lost.
+
 ## Testing without the Mac
 
 `grabkvm-dump HOST` builds on Linux too. It connects like the client and prints every event.
