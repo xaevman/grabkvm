@@ -99,7 +99,7 @@ static int stable_path(const char *name, char out[PATH_MAX])
     }
     logmsg("%s is not the copy in your Nix profile. Install it there first, then run\n"
            "install from the profile copy:\n"
-           "  nix profile add git+ssh://git@github.com/xaevman/grabkvm\n"
+           "  nix profile add github:xaevman/grabkvm\n"
            "  %s install ...",
            self, name);
     return -1;

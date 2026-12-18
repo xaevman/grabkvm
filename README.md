@@ -40,7 +40,7 @@ hour), then `grabkvm-server restart` / `grabkvm-client restart`.
 
 ```sh
 sudo usermod -aG input $USER          # one-time: read /dev/input; then reboot
-nix profile add git+ssh://git@github.com/xaevman/grabkvm
+nix profile add github:xaevman/grabkvm
 grabkvm-server -l                     # check which devices it will capture
 grabkvm-server -g                     # create the shared key (first time only)
 grabkvm-server install -x Launchkey   # systemd user service, starts with the desktop
@@ -67,7 +67,7 @@ still work, and the server tries the clipboard again every 5 seconds.
 ```sh
 mkdir -p ~/.config/grabkvm && chmod 700 ~/.config/grabkvm
 scp linuxbox:.config/grabkvm/psk ~/.config/grabkvm/psk && chmod 600 ~/.config/grabkvm/psk
-nix profile add git+ssh://git@github.com/xaevman/grabkvm   # older Nix: nix profile install ...
+nix profile add github:xaevman/grabkvm   # older Nix: nix profile install ...
 grabkvm-client install linuxbox.local    # LaunchAgent, starts at login
 tail -f ~/Library/Logs/grabkvm-client.log
 ```
@@ -162,3 +162,7 @@ Type `clip some text` to send clipboard text.
   injected keystrokes.
 - The Mac has no way to grab input itself; it only receives.
 - The flake only sees files tracked by git: `git add` new files before building.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
