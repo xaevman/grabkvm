@@ -32,10 +32,12 @@ asan: clean all
 $(BUILD):
 	mkdir -p $@
 
-$(BUILD)/%.o: src/%.c src/proto.h src/service.h | $(BUILD)
+HEADERS := $(wildcard src/*.h)
+
+$(BUILD)/%.o: src/%.c $(HEADERS) | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(BUILD)/%.o: src/%.m | $(BUILD)
+$(BUILD)/%.o: src/%.m $(HEADERS) | $(BUILD)
 	$(CC) $(filter-out -std=%,$(CFLAGS)) -fobjc-arc -c -o $@ $<
 
 $(BUILD)/grabkvm-server: $(BUILD)/server_linux.o $(BUILD)/service.o $(BUILD)/proto.o
@@ -67,6 +69,17 @@ check-alloc: all
 	  echo "check-alloc: allocator calls found (above)"; exit 1; fi
 	@echo "check-alloc: no allocator calls in our objects"
 
+# Style (see CLAUDE.md): clang-format for layout, clang-tidy for naming.
+STYLE_FILES := $(wildcard src/*.c src/*.h src/*.m)
+format:
+	clang-format -i $(STYLE_FILES)
+
+format-check:
+	clang-format --dry-run --Werror $(STYLE_FILES)
+
+lint:
+	clang-tidy --quiet $(SRCS) -- $(CFLAGS)
+
 install: all
 	mkdir -p $(DESTDIR)$(PREFIX)/bin
 	cp $(TARGETS) $(DESTDIR)$(PREFIX)/bin/
@@ -74,4 +87,4 @@ install: all
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all asan analyze check-alloc install clean
+.PHONY: all asan analyze check-alloc format format-check lint install clean

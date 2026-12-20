@@ -6,9 +6,9 @@
 
 // Writes the service definition with args appended to the command line,
 // then enables and (re)starts it. Returns a process exit status.
-int service_install(const char *name, int argc, char **argv);
-int service_uninstall(const char *name);
+int ServiceInstall (const char *name, int argc, char **argv);
+int ServiceRestart (const char *name);
 // Show whether the service is running and the end of its log; with follow,
 // keep printing new log lines. Only returns on error.
-int service_status(const char *name, int follow);
-int service_restart(const char *name);
+int ServiceStatus (const char *name, int follow);
+int ServiceUninstall (const char *name);

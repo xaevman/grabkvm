@@ -1,0 +1,40 @@
+# Layout rules from CLAUDE.md. Apply with `make format`.
+BasedOnStyle: LLVM
+IndentWidth: 4
+ContinuationIndentWidth: 4
+ColumnLimit: 100
+
+# Opening braces stay on the line of the declaration or statement.
+BreakBeforeBraces: Attach
+
+# `int Foo (void)` in declarations and definitions, `Foo()` at call sites, so a
+# text search for "Foo (" finds the definition and "Foo(" the callers.
+SpaceBeforeParens: Custom
+SpaceBeforeParensOptions:
+  AfterControlStatements: true
+  AfterFunctionDeclarationName: true
+  AfterFunctionDefinitionName: true
+  AfterForeachMacros: true
+  AfterIfMacros: true
+
+# Arguments that don't fit go on the following lines, one indent in, one per line.
+AlignAfterOpenBracket: AlwaysBreak
+BinPackArguments: false
+BinPackParameters: OnePerLine
+AllowAllArgumentsOnNextLine: true
+AllowAllParametersOfDeclarationOnNextLine: true
+
+# Every if/else/for/while/do body goes in braces on its own lines: no one-liners.
+InsertBraces: true
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortFunctionsOnASingleLine: None
+AllowShortBlocksOnASingleLine: Never
+AllowShortCaseLabelsOnASingleLine: false
+AllowShortEnumsOnASingleLine: true
+IndentCaseLabels: true
+
+AlignConsecutiveMacros: Consecutive
+AlignTrailingComments: true
+PointerAlignment: Right
+SortIncludes: Never

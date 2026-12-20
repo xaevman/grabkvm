@@ -1,0 +1,38 @@
+# Naming and brace rules from CLAUDE.md, checked with `make lint`.
+Checks: '-*,readability-identifier-naming,readability-braces-around-statements'
+WarningsAsErrors: '*'
+HeaderFilterRegex: 'src/.*'
+CheckOptions:
+  readability-braces-around-statements.ShortStatementLines: 0
+  # Functions: public (external linkage) PascalCase, file-private (static) camelCase.
+  readability-identifier-naming.GlobalFunctionCase: CamelCase
+  readability-identifier-naming.FunctionCase: camelBack
+  # Variables: file-scope static (private to the file) s_ + snake_case; file-scope
+  # global (no static) PascalCase, which the IgnoredRegexp lets through, since
+  # clang-tidy can't tell the two apart. Function locals (static or not) and
+  # parameters camelCase with no prefix.
+  readability-identifier-naming.GlobalVariableCase: lower_case
+  readability-identifier-naming.GlobalVariablePrefix: s_
+  readability-identifier-naming.GlobalVariableIgnoredRegexp: '^[A-Z][A-Za-z0-9]*$'
+  readability-identifier-naming.GlobalPointerCase: lower_case
+  readability-identifier-naming.GlobalPointerPrefix: s_
+  readability-identifier-naming.GlobalPointerIgnoredRegexp: '^(environ|[A-Z][A-Za-z0-9]*)$'
+  readability-identifier-naming.StaticVariableCase: camelBack
+  readability-identifier-naming.LocalVariableCase: camelBack
+  readability-identifier-naming.LocalPointerCase: camelBack
+  readability-identifier-naming.ParameterCase: camelBack
+  readability-identifier-naming.PointerParameterCase: camelBack
+  # Constants: CAPS_CASE_WITH_UNDERSCORES.
+  readability-identifier-naming.GlobalConstantCase: UPPER_CASE
+  readability-identifier-naming.GlobalConstantPointerCase: UPPER_CASE
+  readability-identifier-naming.StaticConstantCase: UPPER_CASE
+  readability-identifier-naming.EnumConstantCase: UPPER_CASE
+  readability-identifier-naming.MacroDefinitionCase: UPPER_CASE
+  # Types and struct fields: PascalCase.
+  readability-identifier-naming.TypedefCase: CamelCase
+  readability-identifier-naming.StructCase: CamelCase
+  readability-identifier-naming.EnumCase: CamelCase
+  readability-identifier-naming.UnionCase: CamelCase
+  readability-identifier-naming.MemberCase: CamelCase
+  # Macros owned by libc or the toolchain.
+  readability-identifier-naming.MacroDefinitionIgnoredRegexp: '^_.*'

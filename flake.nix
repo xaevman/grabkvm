@@ -1,5 +1,5 @@
 {
-  description = "grabkvm: share a Linux (COSMIC/Wayland) keyboard, mouse and clipboard with a Mac";
+  description = "grabkvm: share one machine's keyboard, mouse and clipboard with others over the network";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
@@ -50,6 +50,7 @@
             (monocypherFor pkgs)
             pkgs.cppcheck       # make analyze
             pkgs.clang-analyzer # make analyze (scan-build)
+            pkgs.clang-tools    # make format / make lint (clang-format, clang-tidy)
           ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             pkgs.wl-clipboard # server shells out to wl-paste / wl-copy
             pkgs.evtest       # handy for checking which /dev/input devices are which
