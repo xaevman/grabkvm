@@ -104,6 +104,8 @@ int TcpListen (const char *bindAddr, const char *port);
 void LogMsg (const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 double NowSec (void);
 void RandomBytes (void *buf, size_t n);
+// Release number and commit, e.g. "0.2.0 (e219d07)".
+const char *VersionString (void);
 
 // ---------------------------------------------------------------- wire events
 

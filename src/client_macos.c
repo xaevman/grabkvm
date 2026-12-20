@@ -701,6 +701,7 @@ static void usage (void) {
         "       grabkvm-client install [options] SERVER   start at login (LaunchAgent)\n"
         "       grabkvm-client uninstall\n"
         "       grabkvm-client restart\n"
+        "       grabkvm-client version\n"
         "       grabkvm-client status [-f]                service state and log tail (-f: follow)\n"
         "  -p PORT    server port (default %s)\n"
         "  -K FILE    pre-shared key file (default %s)\n"
@@ -717,6 +718,10 @@ int main (int argc, char **argv) {
     const char *port = GRABKVM_DEFAULT_PORT, *keyfile = NULL;
     int install = 0;
 
+    if (argc > 1 && strcmp(argv[1], "version") == 0) {
+        printf("grabkvm-client %s\n", VersionString());
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "uninstall") == 0) {
         return ServiceUninstall("grabkvm-client");
     }
@@ -777,6 +782,8 @@ int main (int argc, char **argv) {
         crypto_wipe(psk, sizeof psk);
         return ServiceInstall("grabkvm-client", argc - 1, argv + 1);
     }
+
+    LogMsg("grabkvm-client %s", VersionString());
 
     const void *keys[] = {kAXTrustedCheckOptionPrompt};
     const void *vals[] = {kCFBooleanTrue};

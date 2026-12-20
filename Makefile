@@ -8,6 +8,13 @@ LDLIBS  += $(shell pkg-config --libs monocypher)
 BUILD   := build
 PREFIX  ?= /usr/local
 
+# Version reported by `grabkvm-* version` and logged at startup. VERSION is the
+# release number; GIT_REV is the commit, passed in by the Nix build (which has
+# no .git) and otherwise taken from git, "-dirty" if there are local changes.
+VERSION := $(shell cat VERSION)
+GIT_REV ?= $(shell git describe --always --dirty --abbrev=7 --exclude='*' 2>/dev/null || echo unknown)
+CFLAGS  += -I$(BUILD)
+
 ifeq ($(UNAME),Darwin)
   TARGETS := $(BUILD)/grabkvm-client $(BUILD)/grabkvm-dump
   SRCS    := src/client_macos.c src/service.c src/proto.c src/dump.c
@@ -34,6 +41,14 @@ $(BUILD):
 
 HEADERS := $(wildcard src/*.h)
 
+# Rewritten on every build, but only touched when the version changes, so a new
+# commit rebuilds proto.o and nothing else.
+$(BUILD)/version.h: FORCE | $(BUILD)
+	@printf '#define GRABKVM_VERSION "%s"\n#define GRABKVM_REV "%s"\n' '$(VERSION)' '$(GIT_REV)' > $@.tmp
+	@if cmp -s $@.tmp $@; then rm $@.tmp; else mv $@.tmp $@; fi
+
+$(BUILD)/proto.o: $(BUILD)/version.h
+
 $(BUILD)/%.o: src/%.c $(HEADERS) | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
@@ -52,9 +67,9 @@ $(BUILD)/grabkvm-client: $(BUILD)/client_macos.o $(BUILD)/clipboard_macos.o $(BU
 
 # Static analysis: cppcheck, the clang analyzer (scan-build), and GCC's
 # -fanalyzer when the compiler is GCC. Fails on any finding.
-analyze:
+analyze: $(BUILD)/version.h
 	cppcheck --quiet --error-exitcode=1 --enable=warning,performance,portability \
-	  --inline-suppr --language=c --std=c11 -U__cplusplus -UMONOCYPHER_CPP_NAMESPACE -Isrc $(shell pkg-config --cflags monocypher) $(SRCS)
+	  --inline-suppr --language=c --std=c11 -U__cplusplus -UMONOCYPHER_CPP_NAMESPACE -Isrc -I$(BUILD) $(shell pkg-config --cflags monocypher) $(SRCS)
 	$(MAKE) clean
 	scan-build --status-bugs $(MAKE) all
 	@if $(CC) --version | grep -q GCC; then \
@@ -77,7 +92,7 @@ format:
 format-check:
 	clang-format --dry-run --Werror $(STYLE_FILES)
 
-lint:
+lint: $(BUILD)/version.h
 	clang-tidy --quiet $(SRCS) -- $(CFLAGS)
 
 install: all
@@ -87,4 +102,6 @@ install: all
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all asan analyze check-alloc format format-check lint install clean
+FORCE:
+
+.PHONY: FORCE all asan analyze check-alloc format format-check lint install clean

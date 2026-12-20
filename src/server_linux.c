@@ -1150,6 +1150,7 @@ static void usage (void) {
         "       grabkvm-server install [options]   start at login (systemd user service)\n"
         "       grabkvm-server uninstall\n"
         "       grabkvm-server restart\n"
+        "       grabkvm-server version\n"
         "       grabkvm-server status [-f]         service state and log tail (-f: follow)\n"
         "  -p PORT    listen port (default %s)\n"
         "  -b ADDR    bind address (default all)\n"
@@ -1167,6 +1168,10 @@ int main (int argc, char **argv) {
     const char *port = GRABKVM_DEFAULT_PORT, *bindAddr = NULL, *keyfile = NULL;
     int list = 0, gen = 0, install = 0;
 
+    if (argc > 1 && strcmp(argv[1], "version") == 0) {
+        printf("grabkvm-server %s\n", VersionString());
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "uninstall") == 0) {
         return ServiceUninstall("grabkvm-server");
     }
@@ -1237,6 +1242,8 @@ int main (int argc, char **argv) {
         return ServiceInstall("grabkvm-server", argc - 1, argv + 1);
     }
     s_psk = psk;
+
+    LogMsg("grabkvm-server %s", VersionString());
 
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, SIG_DFL);

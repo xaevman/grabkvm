@@ -40,6 +40,10 @@ removes it. To update:
 `nix profile upgrade grabkvm --refresh` (Nix otherwise reuses a fetch for up to an
 hour), then `grabkvm-server restart` / `grabkvm-client restart`.
 
+`version` prints the release and the commit it was built from, for example
+`grabkvm-server 0.2.0 (e219d07)`; the same line starts the log each time it runs. A
+local build of uncommitted changes adds `-dirty`. The release number lives in `VERSION`.
+
 ### Server
 
 **Linux:** the server reads `/dev/input`, so first join the `input` group and reboot:

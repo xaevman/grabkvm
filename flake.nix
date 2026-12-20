@@ -28,11 +28,12 @@
       packages = forAll (pkgs: {
         default = pkgs.stdenv.mkDerivation {
           pname = "grabkvm";
-          version = "0.2.0";
+          version = nixpkgs.lib.fileContents ./VERSION;
           src = self;
           nativeBuildInputs = [ pkgs.pkg-config ];
           buildInputs = [ (monocypherFor pkgs) ];
-          makeFlags = [ "PREFIX=${placeholder "out"}" ]
+          # The commit this build is from, for `grabkvm-* version` and the startup log.
+          makeFlags = [ "PREFIX=${placeholder "out"}" "GIT_REV=${self.shortRev or self.dirtyShortRev or "unknown"}" ]
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
               "WL_PASTE=${pkgs.wl-clipboard}/bin/wl-paste"
               "WL_COPY=${pkgs.wl-clipboard}/bin/wl-copy"
